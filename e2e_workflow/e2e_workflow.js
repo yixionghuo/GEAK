@@ -5164,6 +5164,20 @@ print(json.dumps(res))
     kernelQueue = strategy.kernel_candidates.slice();
     if (KF_ON) kernelQueue = kfMerge(kernelQueue, (ST.kernelQueue || []).filter((k) => kfRegionOf(k) && !unusable(k)));
   }
+  // A carried state with no fusion profile (a resume from the KernelExtract evidence of an earlier run) runs the
+  // fusion profile, its region UTs and the deferred-head UTs here, as Setup would have.
+  if (KF_ON) {
+    if (KERNEL_EXTRACT_ON && kfRecord.status === 'not_run' && (want('head') || want('kernel'))) {
+      let s = { deferred_tasks: profile.deferred_tasks || [], failed_tasks: profile.failed_tasks || [], ...(strategy || {}),
+        head_candidates: headQueue.slice(), kernel_candidates: kernelQueue.slice() };
+      await kfProfile('KernelExtract');
+      s = await kfPrepareRegions(s, ST.throughput || BASELINE_TPUT);
+      s = await kfPrepareDeferredHeads(s, ST.throughput || BASELINE_TPUT);
+      strategy = s;
+      headQueue = applyOpIdentityGuard((s.head_candidates || []).slice(), 'resume fusion profile');
+      kernelQueue = (s.kernel_candidates || []).slice();
+    }
+  }
   if (KF_ON && KERNEL_EXTRACT_ON && (want('head') || want('kernel'))) kernelQueue = await kfResumeRegions(strategy, headQueue, kernelQueue, ST.throughput || BASELINE_TPUT);
   log(`Loaded carried state: EVAL_DIR=${EVAL_DIR}, baseline ${BASELINE_TPUT}, flags='${curFlags}', env='${curEnv}', ${headQueue.length} head + ${kernelQueue.length} kernel candidates.`);
 }
