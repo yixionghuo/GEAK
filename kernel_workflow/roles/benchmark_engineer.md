@@ -216,6 +216,18 @@ when a WORKLOAD_SPEC drove the cases; `baseline_weighted_total_ms = Σ count_i·
 }
 ```
 
+## PHASE=recover
+
+A previous benchmark engineer of this lane did not return in time (its hung-agent guard fired) or returned
+without `baseline_per_case`, but it may already have written `EVAL_DIR/COMMANDMENT.md` and
+`EVAL_DIR/baseline_timing.json`. Read both. When both exist, the COMMANDMENT has its correctness / benchmark /
+profile commands, and `baseline_timing.json` has every case with a latency, return them in the JSON below
+WITHOUT re-running anything (`commandment_path`, the commands copied from the COMMANDMENT,
+`baseline_per_case` from `test_cases`, the geomean / weighted total / reliable flags as saved; say in `notes`
+that this is a recovery). When one is missing or incomplete, finish only what is missing (step 4 for the
+COMMANDMENT, step 5 once for the baseline), then return. Never change files the previous engineer committed
+except to complete them.
+
 ## Return JSON
 ```json
 {

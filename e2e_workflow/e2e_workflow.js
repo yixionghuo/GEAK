@@ -2108,18 +2108,10 @@ function __agentGuarded(prompt, opts, onHung, timeoutFor) {
   ]);
 }
 async function __routeEscalate(prompt, opts, decision, onHung, timeoutFor) {
-  // eikos v2 E1 (R8 / Astra re-review #9 item 7): thread the reserve hooks through the GATED routed branch so
-  // it matches the ORDINARY path — main's abandon-and-adopt `onHung` + per-lane `timeoutFor` were DROPPED here
-  // (every physical dispatch called __agentGuarded(p, o) with no reserve args). SCOPED: the direct
-  // kernel_workflow.js E1 entry does NOT traverse this helper, so this is a correctness fix, not an E1 blocker.
-  // cheap attempt -> deterministic gate -> ONE strong fallback that BYPASSES the cheap map. Records
-  // EVERY physical dispatch, at a fixed cap of 2 per cascade (1 cheap + 1 strong; a throw on the cheap
-  // attempt propagates and the strong one is never made, so the cap is a ceiling, never exceeded). A
-  // cheap attempt that TIMES OUT resolves null via __agentGuarded, fails the gate, and escalates; a
-  // cheap attempt that THROWS (transport error / aborted child) is recorded here too, then re-thrown so
-  // the caller's transport-retry policy is preserved. Residual for the live gates (needs the runtime
-  // abort signal): a timed-out cheap child could still write AFTER the strong fallback; the post-strong
-  // gate below DETECTS a divergent artifact, but true prevention is aborting the cheap child.
+  // Gated routed branch with the ordinary path's reserve hooks (onHung, per-lane timeoutFor): cheap attempt ->
+  // deterministic gate -> ONE strong fallback (cap 2 dispatches). A timed-out cheap attempt resolves null and
+  // escalates; a thrown one is recorded and re-thrown (the caller's transport retry). A late cheap write is only
+  // detected by the post-strong gate (prevention needs the runtime abort signal).
   const lbl = (opts && opts.label) || 'agent';
   const ph = (opts && opts.phase) || '';
   const readFile = decision.readFile;
@@ -3198,6 +3190,15 @@ if (FAST_MODE && typeof setTimeout === 'function' && FAST_HEAD_DEADLINE_MS > 0) 
 // implementation cap (ABL_NESTED_CAP_MS, set by the head loop; null = none) and the trace-replay
 // reserve bound. On expiry it resolves null, which callers treat as "no kernel".
 let ABL_NESTED_CAP_MS = null;
+// A lane given up on (null or thrown: failed setup, guard, cap) is fenced: scripts/fence_lane.sh stops its
+// background agents' commands and makes gpu_lock.sh refuse any later one, so they never touch the next timing.
+const LANE_FENCE_SCHEMA = obj({ out: { type: 'string' } }, []);
+const fenceLane = (a, label) => safeAgent(`Run EXACTLY this command and nothing else; return {"out": <its last line>}:
+\`\`\`bash
+bash ${WORKFLOW_DIR}/scripts/fence_lane.sh ${shq(a.exp_root)} ${shq(String(a.kernel_path).replace(/\/+$/, '').split('/').pop())}
+\`\`\``, { phase: 'Overlay', label: `fence ${label || ''}`, effort: 'low', schema: LANE_FENCE_SCHEMA }, 1).catch(() => null);
+const fenced = (p, a, label) => p.then(async (r) => { if (r == null) await fenceLane(a, label); return r; },
+  async (e) => { await fenceLane(a, label); throw e; });
 async function fastBoundedWorkflow(ref, wfArgs, label) {
   if (laneWindowShort(`nested kernel workflow ${label || ''}`)) return null;
   wfArgs = { ...wfArgs, ...(await laneDeadlineArgs(label, 'HeadKernel')) };
@@ -3207,14 +3208,14 @@ async function fastBoundedWorkflow(ref, wfArgs, label) {
   const fastCap = FAST_MODE && FAST_HEAD_WF_MS > 0 ? FAST_HEAD_WF_MS : null;
   const resCap = laneReserveCapMs();
   const capMs = [ablCap, fastCap, resCap].reduce((m, c) => (c != null && (m == null || c < m) ? c : m), null);
-  if (typeof setTimeout !== 'function' || !(capMs > 0)) return p;
-  return raceLaneCap(p, capMs, () => {
+  if (typeof setTimeout !== 'function' || !(capMs > 0)) return fenced(p, wfArgs, label);
+  return fenced(raceLaneCap(p, capMs, () => {
     if (capMs === resCap) return logLaneAtReserve(label);
     log(`  [${ablCap != null && capMs === ablCap ? ABLATION_ARM : 'fast-mode'}] nested kernel workflow ${label || ''} exceeded ${Math.round(capMs / 60000)}min — abandoning (null) to stay on budget.`);
     if (ablCap != null && capMs === ablCap) {
       ablEvent({ event: 'nested_cap', label: label || '', cap_ms: capMs, action: 'abandon' });
     }
-  });
+  }), wfArgs, label);
 }
 // Milestone lanes: the trace-replay reserve bound alone.
 async function reserveBoundedWorkflow(ref, wfArgs, label) {
@@ -3222,8 +3223,8 @@ async function reserveBoundedWorkflow(ref, wfArgs, label) {
   wfArgs = { ...wfArgs, ...(await laneDeadlineArgs(label, 'Milestone')) };
   const p = workflow(ref, laneArgs(wfArgs)).then((r) => noteKernelKB(r, label));
   const capMs = laneReserveCapMs();
-  if (typeof setTimeout !== 'function' || !(capMs > 0)) return p;
-  return raceLaneCap(p, capMs, () => logLaneAtReserve(label));
+  if (typeof setTimeout !== 'function' || !(capMs > 0)) return fenced(p, wfArgs, label);
+  return fenced(raceLaneCap(p, capMs, () => logLaneAtReserve(label)), wfArgs, label);
 }
 function raceLaneCap(p, capMs, onCap) {
   let to;
@@ -4907,15 +4908,10 @@ print(json.dumps(res))
           log(`[kb] kernel ${k.name} (${kind}) not adopted: ${reason || 'A/B did not complete'} — kept as a reference.`);
         }
       }
-      // ---- Demote what did not survive into a REFERENCE for the roles that come next ----
-      // The store's `e2e_reference_<sha7>.md` stays as its claim; this box's measurements go in a
-      // sibling file that overrides it, surfaced three ways: the reference dir, the prompt block
-      // (WARM_START_ROLES) and the `## Inputs` entry, which always lands.
-      // ---- Tell the STORE what happened ----
-      // `e2e_store.py attest` counts each attempt onto the record (no score or champion moves;
-      // KB_ATTEST_OUTCOME sets the buckets, kb/attest.py:should_retire the curate threshold). Only
-      // config verdicts benched on this box count; a record whose bundle also claims kernels is
-      // reported as config-half-only.
+      // Demote what did not survive: this box's measurements go in a sibling file that overrides the store's
+      // e2e_reference_<sha7>.md (reference dir, WARM_START_ROLES block, ## Inputs). Then tell the STORE:
+      // `e2e_store.py attest` counts each attempt (KB_ATTEST_OUTCOME buckets; kb/attest.py:should_retire);
+      // only config verdicts benched on this box count; a bundle that also claims kernels is config-half-only.
       const configHalfOnly = v => Array.isArray(v.accepted_kernels) && v.accepted_kernels.length > 0;
       const attestable = verdicts.filter(v => v.session_id && kbCanAttestMetric(v) &&
         ['adopted', 'rejected', 'not_reproduced', 'inapplicable'].includes(v.outcome));
@@ -6675,7 +6671,19 @@ if (want('head') && headQueue.length && HEAD_BUDGET > 0) {
 // ===========================================================================
 // Floor: below MIN_KERNEL_TASKS dispatched tasks the noImprove early-stop is off (an empty plan still
 // stops). TIME_DEADLINE_HIT (set only with time_budget_s) stops new milestones, even below the floor.
-while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET && (dispatched < MIN_KERNEL_TASKS || noImprove < 2)) {
+// One milestone's lanes share GPU_LIST: a multi-GPU lane (an L3 MegaKernel group) runs alone, single-GPU lanes
+// one per GPU; the rest stay queued for the next milestone (AgentX keeps going while its prepared queue lasts).
+const laneGpus = (c) => (KF_ON && kfMegaN(kfRegionOf(c))) || Math.max(1, parseInt(c.required_gpu_count, 10) || 1);
+function laneBatch(cs) {
+  const out = [];
+  for (const c of cs) {
+    if (laneGpus(c) > 1 ? out.length : out.length >= GPU_LIST.length || out.some((x) => laneGpus(x) > 1)) continue;
+    out.push(c);
+  }
+  return out;
+}
+while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET &&
+       (dispatched < MIN_KERNEL_TASKS || noImprove < 2 || (KERNEL_EXTRACT_ON && kernelQueue.length > 0))) {
   milestone++;
   const remaining = BUDGET - dispatched;
   const belowFloor = dispatched < MIN_KERNEL_TASKS;
@@ -6717,13 +6725,14 @@ while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET && (dispatche
     break;
   }
 
-  const cands = planCands.slice(0, remaining).map((c, i) => ({
+  const batch = KERNEL_EXTRACT_ON ? laneBatch(planCands.slice(0, remaining)) : planCands.slice(0, remaining);
+  const cands = batch.map((c, i) => ({
     ...(KF_ON ? kfExpand(c) : c), idx: i, gpu_id: GPU_LIST[i % GPU_LIST.length],
     short_name: c.short_name || `k${milestone}_${i}`,
   }));
   // AgentX selection inventories more work than this execution budget can run.
   // Preserve undispatched eligible candidates in carried state for resume.
-  if (KERNEL_EXTRACT_ON) kernelQueue = planCands.slice(cands.length);
+  if (KERNEL_EXTRACT_ON) kernelQueue = planCands.filter((c) => !batch.includes(c));
   dispatched += cands.length;
   log(`Milestone ${milestone}: ${cands.length} kernel candidate(s) [${cands.map(c => c.short_name).join(', ')}], dispatched ${dispatched}/${BUDGET} (floor ${MIN_KERNEL_TASKS})`);
 
@@ -7470,14 +7479,8 @@ if (E2E_WARM_START_ON && KB_DIMS && KB_DIMS.gfx && want('final') && EVAL_DIR &&
 // renders the run report (role-execution-tree HTML + MD).
 if (EVAL_DIR && LLM_STATS) {
   try {
-    // `instance` = this run's eval dir: a stable per-run identity so the parser can dedupe a
-    // nested timeline reached twice (parent-merge + glob) WITHOUT collapsing two distinct lanes
-    // that happen to share a shape. Unique per run, and available with no Date/random.
-    // `route_attempts` surfaces the routing seam's per-attempt record (model/ok/verified/escalated)
-    // into the persisted artifact -- otherwise __routeAttempts is collected and never emitted, leaving
-    // the cheap-vs-strong routing decisions invisible in the run's timeline. Empty ([]) when routing is
-    // OFF, so the OFF artifact is unchanged in substance. Token COST still comes from the transcripts
-    // (both attempts each open their own conversation); this is the decision/attribution audit trail.
+    // `instance` (the eval dir) lets the parser dedupe a nested timeline reached twice without merging two lanes;
+    // `route_attempts` persists the routing seam's per-attempt record ([] when routing is off; cost stays in transcripts).
     const tlJson = JSON.stringify({ ...LLM_TL, instance: EVAL_DIR,
       ...(typeof __routeAttempts !== 'undefined' && __routeAttempts.length ? { route_attempts: __routeAttempts } : {}) });
     const tlPath = `${EVAL_DIR}/reports/trace/agent_timeline.json`;

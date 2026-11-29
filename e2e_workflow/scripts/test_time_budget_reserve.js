@@ -829,13 +829,15 @@ const verdict = { gate: 'accepted', ab_complete: true, e2e_delta_pct: 23.99 };
   ok(rbwStart !== -1 && rbwEnd > rbwStart, 'reserveBoundedWorkflow and its race located');
   const laneHarness = ({ short = false, deadline = {}, capMs = null, result }) => {
     const calls = [], logs = [];
+    const fences = [];
     const fn = new Function('laneWindowShort', 'laneDeadlineArgs', 'workflow', 'laneArgs', 'noteKernelKB',
-      'laneReserveCapMs', 'setTimeout', 'clearTimeout', 'log',
+      'laneReserveCapMs', 'setTimeout', 'clearTimeout', 'log', 'fenced',
       `${src.slice(rbwStart, rbwEnd)}\nreturn reserveBoundedWorkflow;`)(
       () => short, async () => deadline, (ref, args) => { calls.push(args); return result; },
       (a) => ({ ...a, lane_defaults: true }), (r) => r, () => capMs,
-      (cb) => { if (result === NEVER) cb(); return 1; }, () => {}, (m) => logs.push(String(m)));
-    return { run: () => fn({ scriptPath: 'kernel_lane.js' }, { kernel_path: '/task' }, 'k'), calls, logs };
+      (cb) => { if (result === NEVER) cb(); return 1; }, () => {}, (m) => logs.push(String(m)),
+      (p, a, l) => p.then((r) => { if (r == null) fences.push([a.kernel_path, l]); return r; }));
+    return { run: () => fn({ scriptPath: 'kernel_lane.js' }, { kernel_path: '/task' }, 'k'), calls, logs, fences };
   };
   const LANE = { final_patch: 'p', final_geomean: 1.2 };
   const plain = laneHarness({ result: Promise.resolve(LANE) });
@@ -847,6 +849,8 @@ const verdict = { gate: 'accepted', ab_complete: true, e2e_delta_pct: 23.99 };
   const hungLane = laneHarness({ capMs: 60000, result: NEVER });
   ok(await hungLane.run() === null && /still running at the final reserve/.test(hungLane.logs.join('\n')),
     'a lane still running at the boundary is abandoned (null) so Finalize starts on time');
+  ok(hungLane.fences.length === 1 && hungLane.fences[0][0] === '/task' && plain.fences.length === 0,
+    'an abandoned lane is fenced (its background agents stop), a returned one is not');
   const refused = laneHarness({ short: true, result: Promise.resolve(LANE) });
   ok(await refused.run() === null && refused.calls.length === 0, 'a lane refused by the start check never runs');
 

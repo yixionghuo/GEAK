@@ -109,3 +109,53 @@ test('a region UT and its lane are held to the memory budget', () => {
   assert.match(contract, /harness_lib\.memory_gate\(per_case,\s+meta\)/);
   assert.match(contract, /mp_harness\.py --max-extra-mem-mb/);
 });
+
+// ---- lanes of a Milestone and lanes given up on (2026-11-29 GLM Milestone: 5 lanes on 4 GPUs, every
+// benchmark_engineer over the 60-min guard, every lane failed, their agents kept the GPUs) ----
+const KL = fs.readFileSync(path.join(ROOT, '..', 'kernel_workflow', 'kernel_lane.js'), 'utf8');
+
+function batchFn(gpus, megas) {
+  const body = src.slice(src.indexOf('const laneGpus ='), src.indexOf("while (want('kernel')"));
+  // eslint-disable-next-line no-new-func
+  return new Function('KF_ON', 'kfMegaN', 'kfRegionOf', 'GPU_LIST', `${body}\nreturn laneBatch;`)(
+    true, (r) => (r && megas.has(r.id) ? 4 : 0), (c) => ({ id: c.id }), gpus);
+}
+
+test('a milestone runs a multi-GPU lane alone and single-GPU lanes one per GPU; the rest stay queued', () => {
+  const q = ['dcp', 'moe_ar', 'mla', 'idx', 'router'].map((id) => ({ id, required_gpu_count: 1 }));
+  const lb = batchFn(['0', '1', '2', '3'], new Set(['dcp', 'moe_ar']));
+  assert.deepEqual(lb(q).map((c) => c.id), ['dcp'], 'a whole-group lane leaves no GPU for another lane');
+  assert.deepEqual(lb(q.slice(2)).map((c) => c.id), ['mla', 'idx', 'router']);
+  assert.deepEqual(lb([q[2], q[0], q[3]]).map((c) => c.id), ['mla', 'idx'], 'a group lane waits for a later milestone');
+  assert.deepEqual(batchFn(['0', '1'], new Set())(q).map((c) => c.id), ['dcp', 'moe_ar'], 'never more lanes than GPUs');
+  assert.match(src, /const batch = KERNEL_EXTRACT_ON \? laneBatch\(planCands\.slice\(0, remaining\)\) : planCands\.slice\(0, remaining\);/);
+  assert.match(src, /kernelQueue = planCands\.filter\(\(c\) => !batch\.includes\(c\)\);/);
+  assert.match(src, /noImprove < 2 \|\| \(KERNEL_EXTRACT_ON && kernelQueue\.length > 0\)/);
+});
+
+test('a lane the workflow gave up on is fenced, a returned one is not', async () => {
+  const body = src.slice(src.indexOf('const fenced ='), src.indexOf('async function fastBoundedWorkflow('));
+  const calls = [];
+  // eslint-disable-next-line no-new-func
+  const fenced = new Function('fenceLane', `${body}\nreturn fenced;`)(async (a, l) => calls.push([a.kernel_path, l]));
+  assert.equal(await fenced(Promise.resolve({ ok: 1 }), { kernel_path: '/t/a' }, 'a').then((r) => r.ok), 1);
+  assert.equal(await fenced(Promise.resolve(null), { kernel_path: '/t/b' }, 'b'), null);
+  await assert.rejects(fenced(Promise.reject(new Error('Benchmark setup failed')), { kernel_path: '/t/c' }, 'c'));
+  assert.deepEqual(calls, [['/t/b', 'b'], ['/t/c', 'c']]);
+  for (const w of ['fastBoundedWorkflow', 'reserveBoundedWorkflow']) {
+    const b = src.slice(src.indexOf(`async function ${w}(`), src.indexOf('\n}', src.indexOf(`async function ${w}(`)));
+    assert.equal((b.match(/fenced\(/g) || []).length, 2, `${w} fences on both return paths`);
+  }
+  assert.match(src, /scripts\/fence_lane\.sh \$\{shq\(a\.exp_root\)\}/);
+});
+
+test('kernel_lane gives its setup agents the long guard and recovers a baseline the guard cut off', () => {
+  assert.match(KL, /const SETUP_AGENT_TIMEOUT_MS = parseInt\(A\.setup_agent_timeout_ms != null \? A\.setup_agent_timeout_ms : 10800000, 10\);/);
+  assert.match(KL, /const tmo = o && o\.timeout_ms > 0 \? o\.timeout_ms : AGENT_TIMEOUT_MS;/);
+  assert.match(KL, /delete o\.timeout_ms;/, 'the guard option never reaches agent()');
+  for (const l of ["label: 'director:setup'", "label: 'benchmark_engineer'", "label: 'profile_engineer:baseline'"])
+    assert.ok(KL.includes(`${l}, schema: `) && new RegExp(`${l.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}, schema: \\w+, timeout_ms: SETUP_AGENT_TIMEOUT_MS`).test(KL), l);
+  const i = KL.indexOf("label: 'benchmark_engineer:recover'"), t = KL.indexOf("throw new Error('Benchmark setup failed: no baseline recorded')");
+  assert.ok(i > 0 && t > i, 'the recovery runs before the lane is failed');
+  assert.match(fs.readFileSync(path.join(ROOT, '..', 'kernel_workflow', 'roles', 'benchmark_engineer.md'), 'utf8'), /## PHASE=recover/);
+});

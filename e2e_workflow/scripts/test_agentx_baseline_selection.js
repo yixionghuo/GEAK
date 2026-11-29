@@ -31,8 +31,10 @@ const head = between("  if (!KERNEL_EXTRACT_ON && acceptedHeads.length && !searc
 const milestoneRefresh = between('  if (milestoneImproved) {', '\n  // --- (d) Update');
 const milestonePlan = between('  let plan;\n  if (KERNEL_EXTRACT_ON)', '\n  const planCandsRaw');
 const milestoneFilter = between('  const planCandsRaw =', '  if (!planCands.length)');
-const milestoneSchedule = between('  const cands = planCands.slice(0, remaining)',
-  '  // --- (b) PARALLEL optimize');
+// laneBatch: one milestone's lanes on GPU_LIST (KernelFusion off here, so every lane is single-GPU).
+const milestoneSchedule = 'const laneGpus = (c) => Math.max(1, parseInt(c.required_gpu_count, 10) || 1);\n' +
+  between('function laneBatch(', "while (want('kernel')") +
+  between('  const batch = KERNEL_EXTRACT_ON ? laneBatch(', '  // --- (b) PARALLEL optimize');
 const carry = between('const carryState = {', '\n// What this run got from the KB');
 
 function candidate(name) {

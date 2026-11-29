@@ -788,6 +788,10 @@ const cfg = (o) => Object.entries(o).map(([k, v]) =>
 // degrades — re-run with Workflow({resumeFromRunId}) once the client/API is fixed; cached agent results
 // make resume cheap.
 const AGENT_TIMEOUT_MS = parseInt(A.agent_timeout_ms != null ? A.agent_timeout_ms : 3600000, 10);
+// Setup agents (director:setup, benchmark_engineer, profile_engineer:baseline) time the stock kernel several
+// times and wait for GPU locks: with several lanes (and whole-group multi-rank UTs) on one pool they need far
+// longer than an optimization agent. Their guard is this one; a guard that fires on them fails the lane.
+const SETUP_AGENT_TIMEOUT_MS = parseInt(A.setup_agent_timeout_ms != null ? A.setup_agent_timeout_ms : 10800000, 10);
 const AGENT_RETRIES = Math.max(1, parseInt(A.agent_retries != null ? A.agent_retries : 4, 10));
 // GEAK-ABLATION-ARMS-v1 (B6): registered mechanical dispatches are folded into the NEXT
 // agent instead of getting an agent of their own. In the historical Qwen3 run the
@@ -1965,19 +1969,22 @@ async function agentTCore(p, o) {
   // non-routed (routing=false calls it with no id), so the recorded timeline event stays byte-identical.
   const dispatchId = arguments.length > 2 ? arguments[2] : null;
   const label = (o && o.label) ? o.label : 'agent';
+  // o.timeout_ms: this call's hung-agent guard (setup agents); never forwarded to agent().
+  const tmo = o && o.timeout_ms > 0 ? o.timeout_ms : AGENT_TIMEOUT_MS;
+  if (o && o.timeout_ms != null) { o = { ...o }; delete o.timeout_ms; }
   if (ABL_B6 && typeof p === 'string') { const pre = ablDrainPrelude(); if (pre) p = pre + p; }
   for (let attempt = 1; attempt <= AGENT_RETRIES; attempt++) {
     const ev = tlAgent(p, o, attempt, dispatchId);   // record AT DISPATCH; ok=false until it resolves (dispatch id threaded for receipt-by-id — Astra re-review #6)
     try {
-      if (typeof setTimeout !== 'function' || !(AGENT_TIMEOUT_MS > 0)) {
+      if (typeof setTimeout !== 'function' || !(tmo > 0)) {
         const r0 = await agent(p, o); if (ev && r0) ev.ok = true; return r0;
       }
       let to;
       const guard = new Promise((resolve) => {
         to = setTimeout(() => {
-          log(`  [hung-agent guard] ${label} exceeded ${Math.round(AGENT_TIMEOUT_MS / 60000)}min with no return — resolving null so the round proceeds.`);
+          log(`  [hung-agent guard] ${label} exceeded ${Math.round(tmo / 60000)}min with no return — resolving null so the round proceeds.`);
           resolve(null);
-        }, AGENT_TIMEOUT_MS);
+        }, tmo);
       });
       // A timeout resolves null (returned as-is, no retry). An API/agent error rejects -> caught below.
       const r = await Promise.race([
@@ -2299,7 +2306,7 @@ const setup = await agentT(
     EXPECTED_DEVICE_NAME, EXPECTED_PHYSICAL_CU_COUNT,
     ...(STATE_DIR ? { STATE_DIR } : {}),
   }),
-  { phase: 'Setup', label: 'director:setup', schema: SETUP_SCHEMA });
+  { phase: 'Setup', label: 'director:setup', schema: SETUP_SCHEMA, timeout_ms: SETUP_AGENT_TIMEOUT_MS });
 if (!setup || !setup.eval_dir) throw new Error('Setup failed: director did not return an eval_dir');
 const EVAL_DIR = setup.eval_dir;
 const CANONICAL = setup.workspace;       // canonical current-best workspace (advances each round)
@@ -2454,7 +2461,7 @@ const KK_REFS = (analysis && Array.isArray(analysis.kk_refs)) ? analysis.kk_refs
 // PHASE: Benchmark setup (Benchmark Engineer)
 // ===========================================================================
 phase('Benchmark');
-const bench = await agentT(
+let bench = await agentT(
   roleAgent('benchmark_engineer', 'setup', 'Build the COMMANDMENT and record a reliable baseline.', {
     WORKSPACE: CANONICAL, EVAL_DIR, SKILL_DIR: WORKFLOW_DIR, GPU_ID: GPU_POOL,
     ANALYSIS: analysis,
@@ -2462,7 +2469,18 @@ const bench = await agentT(
     ...(WORKLOAD_SPEC_PATH ? { WORKLOAD_SPEC_PATH } : {}),
     ...(WORKLOAD_SPEC ? { WORKLOAD_SPEC } : {}),
   }),
-  { phase: 'Benchmark', label: 'benchmark_engineer', schema: BENCH_SCHEMA });
+  { phase: 'Benchmark', label: 'benchmark_engineer', schema: BENCH_SCHEMA, timeout_ms: SETUP_AGENT_TIMEOUT_MS });
+// A guard that fired (or a reply without the baseline) does not mean no baseline was recorded: the engineer
+// saves COMMANDMENT.md and baseline_timing.json before it returns. Read them back before failing the lane.
+if (!bench || !bench.baseline_per_case) {
+  log('  benchmark_engineer returned no baseline; recovering it from EVAL_DIR (COMMANDMENT.md, baseline_timing.json).');
+  bench = await agentT(
+    roleAgent('benchmark_engineer', 'recover', 'Return the baseline a previous benchmark engineer of this lane saved.', {
+      WORKSPACE: CANONICAL, EVAL_DIR, SKILL_DIR: WORKFLOW_DIR, GPU_ID: GPU_POOL, ANALYSIS: analysis,
+      ...(WORKLOAD_SPEC_PATH ? { WORKLOAD_SPEC_PATH } : {}),
+    }),
+    { phase: 'Benchmark', label: 'benchmark_engineer:recover', schema: BENCH_SCHEMA, timeout_ms: SETUP_AGENT_TIMEOUT_MS });
+}
 if (!bench || !bench.baseline_per_case) throw new Error('Benchmark setup failed: no baseline recorded');
 const BASELINE_PER_CASE = bench.baseline_per_case;
 const BASELINE_GEOMEAN_MS = bench.baseline_geomean_ms;
@@ -2478,7 +2496,7 @@ let profileSummary = await agentT(
     COMMANDMENT, GFX, DEVICE_TARGET, PHYSICAL_CU_COUNT, ROOFLINE_STATUS,
     ...RESUME_INPUT,
   }),
-  { phase: 'Profile', label: 'profile_engineer:baseline', schema: PROFILE_SCHEMA });
+  { phase: 'Profile', label: 'profile_engineer:baseline', schema: PROFILE_SCHEMA, timeout_ms: SETUP_AGENT_TIMEOUT_MS });
 log(`Baseline bottleneck: ${profileSummary ? profileSummary.bottleneck : '?'} (dispatch_count=${profileSummary ? profileSummary.dispatch_count : '?'})`);
 
 // ===========================================================================
