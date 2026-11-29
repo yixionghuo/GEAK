@@ -137,6 +137,8 @@ def main():
         out = []
         for c in sel:
             case_call, case_graph = case_execution(c)
+            # First call of this fresh process, before timing: what the leg allocates for this case.
+            mem = h.measure_call_memory(lambda c=c: case_call(c["args"])) if hasattr(h, "measure_call_memory") else {}
             r = h.time_op(lambda c=c: case_call(c["args"]), graph=case_graph, detail=True)
             out.append({"sig": c["sig"], "regime": c.get("regime", ""), "m": c.get("m"),
                         "ms": (r or {}).get("ms"), "wall_ms": (r or {}).get("wall_ms"),
@@ -144,7 +146,8 @@ def main():
                         # Which cache condition produced `ms`. A decode A/B read under 'write-evict' is
                         # not comparable to one read under 'read-evict' (1.40 vs 1.12 on MI355X --
                         # see harness_lib.cache_policy), so the two must never be folded together.
-                        "cache_condition": (r or {}).get("cache_condition")})
+                        "cache_condition": (r or {}).get("cache_condition"),
+                        "memory": mem})
         print(json.dumps({"cases": out, "identity": _identity(meta["target_callable"])}))
         return
 

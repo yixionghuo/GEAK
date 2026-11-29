@@ -637,8 +637,13 @@ const DEEP_FINAL_ACCURACY_LIMIT = parseInt(A.deep_final_accuracy_limit != null ?
 const ACCURACY_GATE = String(A.accuracy_gate || 'none').trim();          // 'none' | 'gsm8k'
 const ACCURACY_LIMIT = parseInt(A.accuracy_limit != null ? A.accuracy_limit : 200, 10); // sampled gsm8k subset size
 const ACCURACY_TOL = parseFloat(A.accuracy_tol != null ? A.accuracy_tol : 0.01);        // allowed absolute exact_match drop vs baseline
+// A sampled miss within ACCURACY_MARGINAL_BAND is subset noise: it is decided again on ACCURACY_FULL_LIMIT items.
+const ACCURACY_FULL_LIMIT = parseInt(A.accuracy_full_limit != null ? A.accuracy_full_limit : 1319, 10);
+const ACCURACY_MARGINAL_BAND = parseFloat(A.accuracy_marginal_band != null ? A.accuracy_marginal_band : 0.02);
+const ACCURACY_ESCALATION = ACCURACY_FULL_LIMIT > ACCURACY_LIMIT && ACCURACY_MARGINAL_BAND > 0
+  ? { ACCURACY_FULL_LIMIT, ACCURACY_MARGINAL_BAND } : {};
 const ACCURACY_INPUTS = (ACCURACY_GATE !== 'none')
-  ? { ACCURACY_GATE, ACCURACY_LIMIT, ACCURACY_TOL, GSM8K_EVAL_SCRIPT: `${WORKFLOW_DIR}/scripts/gsm8k_eval.py` }
+  ? { ACCURACY_GATE, ACCURACY_LIMIT, ACCURACY_TOL, ...ACCURACY_ESCALATION, GSM8K_EVAL_SCRIPT: `${WORKFLOW_DIR}/scripts/gsm8k_eval.py` }
   : {};
 // Simulated speculative acceptance (run_e2e forwards the switch names it finds, e.g.
 // SGLANG_SIMULATE_ACC_*) serves output that is neither deterministic nor model-faithful, so roles
@@ -671,7 +676,8 @@ if (GPU_FAMILY.isolate) KERNEL_KNOWLEDGE_DIR = '';
 const KF_ON = String(A.kernel_fusion != null ? A.kernel_fusion : 'false') === 'true';
 const KF_ACCURACY_GATE = String(A.accuracy_gate || 'gsm8k').trim();
 const KF_ACCURACY_INPUTS = KF_ACCURACY_GATE !== 'none'
-  ? { ACCURACY_GATE: KF_ACCURACY_GATE, ACCURACY_LIMIT, ACCURACY_TOL, GSM8K_EVAL_SCRIPT: `${WORKFLOW_DIR}/scripts/gsm8k_eval.py` }
+  ? { ACCURACY_GATE: KF_ACCURACY_GATE, ACCURACY_LIMIT, ACCURACY_TOL, ...ACCURACY_ESCALATION,
+    GSM8K_EVAL_SCRIPT: `${WORKFLOW_DIR}/scripts/gsm8k_eval.py` }
   : {};
 let KF_SOFT_LANDED = false;
 const kfLandSoft = () => { KF_SOFT_LANDED = true; Object.assign(ACCURACY_INPUTS, KF_ACCURACY_INPUTS); };
@@ -2643,6 +2649,63 @@ function reusePreparedUT(kernel) {
     smoke: 'pass', unittest_smoke: 'pass' };
 }
 
+// AgentX: a prepared UT froze its baseline before anything was banked. When a banked win changes its seam's module
+// (or source file), the UT is re-frozen on CURRENT_OVERLAY first (roles/_fragments/rebase_ut.md); failing that, the
+// candidate is skipped, never timed against code the server no longer runs.
+const REBASE_OVERLAPPING_UT = String(A.rebase_overlapping_ut != null ? A.rebase_overlapping_ut : 'true') !== 'false';
+const seamModuleOf = (spec) => String(spec || '').split(':')[0].trim();
+const modulesOverlap = (a, b) => !!a && !!b && (a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`));
+function seamFactsOf(k) {
+  const r = (k && k.prepared_ut && k.prepared_ut.result) || {};
+  const specs = [k && k.target_callable, r.target_callable].filter(Boolean);
+  return { modules: [...new Set(specs.map(seamModuleOf).filter(Boolean))],
+    files: [k && k.source_path_in_sglang, r.source_path_in_sglang].filter(Boolean).map(String) };
+}
+function bankedOnSameSeam(k) {
+  let banked;
+  try { banked = [...acceptedHeads, ...acceptedKernels]; } catch (e) { return []; }
+  const me = seamFactsOf(k), name = k && k.short_name;
+  return banked.filter((b) => b && b.short_name !== name && (
+    me.modules.some((m) => modulesOverlap(m, seamModuleOf(b.target_callable))) ||
+    (!!b.source_path_in_sglang && me.files.includes(String(b.source_path_in_sglang)))));
+}
+const REBASED_UTS = new Map();   // `${short_name}@${overlay}` -> rebased kernel | null
+async function rebasedPreparedUT(k, inputs, opts) {
+  if (!REBASE_OVERLAPPING_UT || !curOverlay || !k || !k.prepared_ut || !k.prepared_ut.result) return k;
+  const hits = bankedOnSameSeam(k);
+  if (!hits.length) return k;
+  const t = String(k.short_name || 'task'), key = `${t}@${curOverlay}`;
+  if (REBASED_UTS.has(key)) return REBASED_UTS.get(key);
+  const banked = hits.map((b) => ({ short_name: b.short_name, target_callable: b.target_callable || '' }));
+  log(`  ${t}: seam overlaps banked ${banked.map((b) => b.short_name).join(', ')}; re-freezing its UT on the current overlay.`);
+  const rin = {
+    EVAL_DIR, MODEL_PATH, GPU_ID: inputs.GPU_ID != null ? inputs.GPU_ID : GPU_LIST[0], WORKLOAD, TASK, ROUND: `rebase_${t}`,
+    ...(inputs.GPU_GROUP ? { GPU_GROUP: inputs.GPU_GROUP, REQUIRED_GPU_COUNT: inputs.REQUIRED_GPU_COUNT } : {}),
+    BASELINE_LOG: `${EVAL_DIR}/baseline/server.log`, EVIDENCE_DIR: `${EVAL_DIR}/kernel_extraction/round_rebase_${t}`,
+    CURRENT_FLAGS: curFlags, CURRENT_ENV: curEnv, CURRENT_OVERLAY: curOverlay,
+    PRIOR_TASK_DIR: k.prepared_ut.result.task_dir || '', REBASE: { task: t, banked_on_same_seam: banked },
+    PREVIOUS_UT_DELIVERY: (profile && profile.kernel_extraction_delivery_json) || '',
+    SOURCE_DELIVERY_REQUIRED: true, REMAINING_MIN: remainingMin(), SKILL_DIR: WORKFLOW_DIR,
+    ...(inputs.MEM_BUDGET_SCRIPT ? { MEM_BUDGET_SCRIPT: inputs.MEM_BUDGET_SCRIPT } : {}),
+  };
+  const intro = `Read ${WORKFLOW_DIR}/roles/_fragments/rebase_ut.md: it is your whole scope (task ${t}).`;
+  let out = null;
+  try {
+    const reply = await safeAgent(roleAgent('kernel_extractor', 'prepare', intro, rin),
+      { phase: (opts && opts.phase) || 'HeadKernel', label: `kernel_extractor:rebase ${t}`, schema: AGENTX_PREPARATION_SCHEMA }, 1);
+    if (!reply || !reply.delivery_path) throw new Error('no delivery_path');
+    const prep = readAgentXPreparation(reply);
+    const all = [...(prep.head_candidates || []), ...(prep.kernel_candidates || [])];
+    const found = all.find((x) => x && x.short_name === t) || (all.length === 1 ? all[0] : null);
+    if (found && found.prepared_ut) out = { ...k, ...found, short_name: k.short_name };
+  } catch (e) {
+    log(`  ${t}: rebase failed (${String((e && e.message) || e).slice(0, 300)}).`);
+  }
+  REBASED_UTS.set(key, out);
+  log(`  ${t}: ${out ? `UT re-frozen (${(out.prepared_ut.result || {}).task_dir || '?'})` : 'no rebased UT; skipped'}.`);
+  return out;
+}
+
 // AgentX reuses its prepared UT. Otherwise run kernel_extractor and, while smoke passes but the
 // baseline is not frozen or the kernel selection is unverified, re-invoke it with a corrective (up to
 // BASELINE_EXTRACT_RETRIES); if still incomplete, return an extract failure so the head is flagged
@@ -2651,7 +2714,11 @@ function reusePreparedUT(kernel) {
 async function extractWithBaseline(role, phase, intro, inputs, opts) {
   const smokeOk = (e) => !!(e && e.task_dir && (e.smoke === 'pass' || e.unittest_smoke === 'pass'));
   const head = (inputs && inputs.KERNEL) || {};
-  if (typeof KERNEL_EXTRACT_ON !== 'undefined' && KERNEL_EXTRACT_ON) return reusePreparedUT(head);
+  if (typeof KERNEL_EXTRACT_ON !== 'undefined' && KERNEL_EXTRACT_ON) {
+    const k = await rebasedPreparedUT(head, inputs || {}, opts || {});
+    return k ? reusePreparedUT(k) : { smoke: 'fail', unittest_smoke: 'fail',
+      smoke_detail: 'a banked win changed its seam and re-freezing the UT on the current overlay failed' };
+  }
   const captureIntro = `${intro} CAPTURE STORAGE BOUNDS (issue #429): every capture EXTRA_ENV MUST include ` +
     `\`${CAPTURE_STORAGE_ENV}\`. Use kernel_selection.py with --task-dir "$TASK" so the selected oracle is ` +
     `promoted and all capture.pid-* dirs are reclaimed. Unittests for large MoE oracles MUST use ` +
@@ -2825,9 +2892,11 @@ const SPEEDUP_REVIEW_RESULTS = new Map();
 // confirmation that nobody reads, so the candidate stays 'inconclusive' and loses its slot. Give the
 // review agent the A/B's own estimate plus headroom, never beyond the search window before the reserve.
 const REVIEW_TIMEOUT_HEADROOM = 1.25;
+const ACCURACY_ESCALATION_MS = 30 * 60000;
 function reviewAgentTimeoutFor(reviewInputs) {
   const needMs = IS_AGENTX
-    ? Math.ceil(agentxAbMs(abLegs(reviewInputs), Math.max(1, Number(reviewInputs.REPLICAS) || 1)) * REVIEW_TIMEOUT_HEADROOM)
+    ? Math.ceil(agentxAbMs(abLegs(reviewInputs), Math.max(1, Number(reviewInputs.REPLICAS) || 1)) * REVIEW_TIMEOUT_HEADROOM) +
+      (reviewInputs.ACCURACY_FULL_LIMIT ? ACCURACY_ESCALATION_MS : 0)
     : 0;
   return () => {
     const base = agentTimeoutFor();
@@ -3621,6 +3690,7 @@ const KF_TASK = String(A.kf_task || '');   // operator constraints, binding on e
 // A finished analysis (run_e2e.py reads kf_topk_json into it): reused, not re-run.
 const KF_TOPK = A.kf_topk && typeof A.kf_topk === 'object' && Array.isArray(A.kf_topk.candidates) ? A.kf_topk : null;
 const KF_UT_CONTRACT = `${WORKFLOW_DIR}/roles/_fragments/fusion_ut_contract.md`;
+const KF_MEM_BUDGET_SCRIPT = `${WORKFLOW_DIR}/scripts/mem_budget.py`;
 // The fused kernel a kernel lane writes for a region: the co-optimization method (its prompt steps 0-7, then
 // its SKILL.md), mapped onto the region UT and its hand-back by the fusion-kernel skill.
 const KF_COOPT_DIR = `${WORKFLOW_DIR}/knowledge/kernel_fusion_skills/co-optimization`;
@@ -3785,7 +3855,7 @@ async function kfPrepare(c, gpu, previous, throughput, group) {
     PREVIOUS_WORKLOAD_JSON: (profile && profile.profile_workload_json) || '',
     PREVIOUS_RANKING_JSON: (profile && profile.kernel_ranking_json) || '',
     PREVIOUS_UT_DELIVERY: (profile && profile.kernel_extraction_delivery_json) || '',
-    TRACE_DIR: kfRecord.trace_dir,
+    TRACE_DIR: kfRecord.trace_dir, MEM_BUDGET_SCRIPT: KF_MEM_BUDGET_SCRIPT,
     FUSION_SCOPE: [{ task: t, fusion_level: c.level, region: c.region, device_kernels: c.kernels || [],
       phases: c.phases || [], seam: c.seam || {}, inputs_outputs: c.inputs_outputs || '', m_range: c.m_range || '',
       ...kfPick(c, ['mega', 'required_gpu_count', 'comm']), analysis: kfAnalysisOf(c) }],
@@ -3983,6 +4053,7 @@ const kfExtractIntro = (c) => (!kfRegionOf(c) ? '' : kfIntro(
   `Build the immutable unittest task dir for a FUSION REGION, not a single kernel. Read ${KF_UT_CONTRACT} first: ` +
   'its FUSION UT CONTRACT and its kernel_extractor section are your scope for this invocation.'));
 const kfExtractInputs = (c) => (!kfRegionOf(c) ? {} : { FUSION_ANALYSIS: kfAnalysisOf(kfRegionOf(c)),
+  MEM_BUDGET_SCRIPT: KF_MEM_BUDGET_SCRIPT, BASELINE_LOG: `${EVAL_DIR}/baseline/server.log`,
   ...(A.kf_workload_summary ? { WORKLOAD_SUMMARY: String(A.kf_workload_summary) } : {}),
   ...(kfLaneGpus(c).gpu_ids ? { GPU_GROUP: kfLaneGpus(c).gpu_ids, REQUIRED_GPU_COUNT: kfLaneGpus(c).gpus_per_job } : {}) });
 function kfLaneTask(c) {
@@ -4000,7 +4071,9 @@ function kfLaneTask(c) {
     `kernel region of a live LLM serving stack. Read first, in this order: ${KF_COOPT_DIR}/fusion_kernel_prompt.md ` +
     `(the method, steps 0-7), ${KF_COOPT_DIR}/SKILL.md (§0.1, §0.2), then ${KF_KERNEL_SKILL} (the task dir and ` +
     'hand-back) and the references they link.' + mega + ' The region: ' +
-    JSON.stringify(region) + '. ' + GRAPH_REQ + (TASK || '') + (KF_TASK ? ` OPERATOR CONSTRAINTS: ${KF_TASK}` : '');
+    JSON.stringify(region) + '. MEMORY: the UT fails extra device memory over meta.acceptance.max_extra_mem_mb; size ' +
+    'staging/workspace buffers to it (chunk, reuse, allocate once), never per call at the largest width. ' +
+    GRAPH_REQ + (TASK || '') + (KF_TASK ? ` OPERATOR CONSTRAINTS: ${KF_TASK}` : '');
 }
 // The integrate A/B of a region: its facts in KERNEL_RESULT and the accuracy gate, both in the inputs, so
 // the Finalize-gate's replay of a pending A/B and a corrective re-author keep them. {} for any other kernel.

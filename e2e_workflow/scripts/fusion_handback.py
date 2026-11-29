@@ -35,6 +35,20 @@ HB_DIR = "_handback"            # where a kernel lane writes support.json / note
 HB_FILES = ("support.json", "notes.md", "init.py", "ut_result.json")
 FAILED = {"error", "fail", "failed", "rejected", "unknown", "incomplete", ""}
 SPEEDUP_RE = re.compile(r"^(GEAK_WEIGHTED_SPEEDUP|GEAK_GEOMEAN_SPEEDUP)[=:]\s*([0-9.]+)", re.M)
+MEM_RE = re.compile(r"^GEAK_EXTRA_MEM_MB[=:]\s*([0-9.]+)", re.M)
+
+
+def _mem_budget(meta):
+    b = ((meta or {}).get("acceptance") or {}).get("max_extra_mem_mb")
+    return float(b) if isinstance(b, (int, float)) and b > 0 else None
+
+
+def _extra_mem(ut):
+    for key in ("extra_mem_mb", "memory_extra_mb"):
+        v = (ut or {}).get(key)
+        if isinstance(v, (int, float)):
+            return float(v)
+    return None
 
 
 def _load(path, default=None):
@@ -146,8 +160,10 @@ def _run_unittest(task_dir, handback, gpu, timeout):
         except subprocess.TimeoutExpired:
             out, code = "", -1
         m = SPEEDUP_RE.findall(out)
+        mm = MEM_RE.findall(out)
         return {"exit_code": code, "correctness": "pass" if code == 0 else "fail",
-                "speedup": float(m[-1][1]) if m else 0.0, "log_tail": out[-3000:]}
+                "speedup": float(m[-1][1]) if m else 0.0, "extra_mem_mb": float(mm[-1]) if mm else None,
+                "log_tail": out[-3000:]}
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -204,13 +220,23 @@ def check(task_dir, handback, run=False, gpu="", timeout=7200):
             problems.append("ut_result.json has no speedup")
         elif min_sp and sp < min_sp:
             problems.append(f"speedup {sp:.3f} is below meta.acceptance.min_speedup {min_sp}")
+        budget, extra = _mem_budget(meta), _extra_mem(ut)
+        if budget is not None and extra is not None and extra > budget:
+            problems.append(f"extra device memory {extra:.0f} MB is above meta.acceptance.max_extra_mem_mb "
+                            f"{budget:.0f} MB: the served process has no headroom for it (KV starvation / OOM)")
+        elif budget is not None and extra is None:
+            warnings.append("ut_result.json has no extra_mem_mb: the memory gate was not measured on this hand-back")
     if not os.path.isfile(os.path.join(task_dir, "controls", "controls.json")):
         warnings.append("the task dir has no controls/controls.json (UT built before the unified standard)")
     res = {"handback": handback, "speedup": sp}
     if run and not problems:
         kf = _run_unittest(task_dir, handback, gpu, timeout)
         _dump(os.path.join(handback, "ut_result.kf.json"), kf)
-        res["rerun"] = {k: kf[k] for k in ("exit_code", "correctness", "speedup")}
+        res["rerun"] = {k: kf[k] for k in ("exit_code", "correctness", "speedup", "extra_mem_mb")}
+        budget = _mem_budget(meta)
+        if budget is not None and kf.get("extra_mem_mb") is not None and kf["extra_mem_mb"] > budget:
+            problems.append(f"re-run: extra device memory {kf['extra_mem_mb']:.0f} MB is above "
+                            f"meta.acceptance.max_extra_mem_mb {budget:.0f} MB")
         if kf["exit_code"] != 0:
             problems.append(f"re-running the task's unittest on the hand-back failed (exit {kf['exit_code']})")
         elif sp and kf["speedup"] and not (0.85 <= kf["speedup"] / sp <= 1.15):

@@ -1603,6 +1603,60 @@ def assert_legs_differ(task_dir, base, cand, meta, timeout=600):
     return primary
 
 
+def measure_call_memory(call):
+    """Device memory one call of a leg needs, from a FRESH process (its first call, so lazily allocated
+    workspaces, IPC / symmetric buffers and caches the implementation keeps are included).
+
+    Returns ``{"peak_mb", "device_mb"}``: ``peak_mb`` is the torch-allocator peak above what was allocated
+    before the call; ``device_mb`` is the drop of the DEVICE's free memory (``mem_get_info``), which also sees
+    allocations that bypass the torch allocator (hipMalloc / hipExtMallocWithFlags IPC buffers). ``{}`` off GPU.
+    A served process has only the headroom left after its KV cache and CUDA graphs; a candidate that needs much
+    more than the baseline leg at the same case starves the KV pool or aborts on its first large step, which a
+    timing-only UT never shows."""
+    torch = _torch()
+    if not torch.cuda.is_available():
+        return {}
+    sync(torch)
+    free0 = torch.cuda.mem_get_info()[0]
+    alloc0 = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    out = call()
+    sync(torch)
+    peak = (torch.cuda.max_memory_allocated() - alloc0) / 2 ** 20
+    dev = (free0 - torch.cuda.mem_get_info()[0]) / 2 ** 20
+    del out
+    return {"peak_mb": round(max(0.0, peak), 1), "device_mb": round(max(0.0, dev), 1)}
+
+
+def extra_mem_mb(base, cand):
+    """The candidate's extra device memory over the baseline leg for one case (MB), from two
+    ``measure_call_memory`` results; None when either leg was not measured."""
+    if not base or not cand:
+        return None
+    return round(max(cand.get("peak_mb", 0) - base.get("peak_mb", 0),
+                     cand.get("device_mb", 0) - base.get("device_mb", 0), 0.0), 1)
+
+
+def memory_gate(per_case, meta, *, out=sys.stdout):
+    """The UT's memory gate: the largest per-case extra memory of the candidate over the baseline against
+    ``meta.acceptance.max_extra_mem_mb`` (the headroom budget, see scripts/mem_budget.py). Prints the protocol
+    lines ``GEAK_EXTRA_MEM_MB=<mb> budget_mb=<mb|none> worst=<sig>`` and ``MEMORY: PASS|FAIL|UNMEASURED`` and
+    returns ``{"extra_mem_mb", "budget_mb", "worst", "status"}``; a unittest exits 1 when status is FAIL."""
+    rows = [(r.get("sig"), r.get("extra_mem_mb")) for r in per_case or [] if r.get("extra_mem_mb") is not None]
+    budget = ((meta or {}).get("acceptance") or {}).get("max_extra_mem_mb")
+    budget = float(budget) if isinstance(budget, (int, float)) and budget > 0 else None
+    if not rows:
+        res = {"extra_mem_mb": None, "budget_mb": budget, "worst": "", "status": "UNMEASURED"}
+    else:
+        worst, mb = max(rows, key=lambda x: x[1])
+        res = {"extra_mem_mb": mb, "budget_mb": budget, "worst": worst,
+               "status": "FAIL" if (budget is not None and mb > budget) else "PASS"}
+    print(f"GEAK_EXTRA_MEM_MB={res['extra_mem_mb']} budget_mb={res['budget_mb'] if budget is not None else 'none'} "
+          f"worst={res['worst']}", file=out)
+    print(f"MEMORY: {res['status']}", file=out, flush=True)
+    return res
+
+
 def _median(xs):
     s = sorted(xs)
     n = len(s)
@@ -1647,7 +1701,7 @@ def measure_legs(task_dir, meta, *, timeout=3600, max_reps=3, undecided=(0.95, 1
     lo, hi = undecided
     per_case = []
     for sig in _run_leg(task, base, "list", timeout=timeout)["sigs"]:
-        row, bms, oms = None, [], []
+        row, bms, oms, mem = None, [], [], (None, None)
         for _ in range(max(1, int(max_reps))):
             b = _run_leg(task, base, "time", bucket=sig, timeout=timeout)["cases"]
             o = _run_leg(task, cand, "time", bucket=sig, timeout=timeout)["cases"]
@@ -1655,6 +1709,7 @@ def measure_legs(task_dir, meta, *, timeout=3600, max_reps=3, undecided=(0.95, 1
                 break
             if row is None:
                 row = b[0]
+                mem = (b[0].get("memory"), o[0].get("memory"))
             bms.append(b[0].get("ms"))
             oms.append(o[0].get("ms"))
             good_b, good_o = [x for x in bms if x], [y for y in oms if y]
@@ -1673,7 +1728,9 @@ def measure_legs(task_dir, meta, *, timeout=3600, max_reps=3, undecided=(0.95, 1
                          "speedup": (bm / om) if (bm and om) else None,
                          "reps": len(bms), "candidate_sha256": cand_sha,
                          "speedup_spread": ((max(pair_sp) - min(pair_sp)) / _median(pair_sp)
-                                            if len(pair_sp) > 1 else 0.0)})
+                                            if len(pair_sp) > 1 else 0.0),
+                         "baseline_memory": mem[0], "optimized_memory": mem[1],
+                         "extra_mem_mb": extra_mem_mb(mem[0], mem[1])})
     return per_case
 
 

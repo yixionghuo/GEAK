@@ -50,6 +50,21 @@ The UT must not pin the current kernel structure:
    holds the CANDIDATE, and a restore to pristine makes the timing gate that follows time the baseline
    against itself. Run the timing gate on the restored candidate (or before the controls), and record
    the sha256 of `kernel_src/` that was timed in `run/ut_result.json`.
+10. Hold the candidate to the served process's MEMORY HEADROOM. The live server sizes its KV pool first and
+    captures its CUDA graphs; the little left is what every step's activations and workspaces must fit in, and
+    the largest served step already uses most of it. A fused kernel that allocates more (pipelined send/recv
+    buffers, split-K workspaces, symmetric / IPC buffers) passes a timing-only UT and then starves the KV pool or
+    aborts on its first large prefill. So: compute the budget with `python3 <MEM_BUDGET_SCRIPT> --log
+    <BASELINE_LOG> --out run/mem_budget.json` (default 5% of the smallest per-rank headroom after start-up;
+    `OPERATOR_CONSTRAINTS` may set another share) and record its `max_extra_mem_mb` as
+    `meta.acceptance.max_extra_mem_mb`. The UT measures, per case, each leg's FIRST call in a fresh process
+    (torch-allocator peak and the device's free-memory drop, which also sees allocations outside torch) and
+    fails when the candidate's extra over the baseline exceeds the budget: a single-GPU `unittest.py` passes
+    `harness_lib.measure_legs(...)`' `per_case` (it carries `extra_mem_mb`) to `harness_lib.memory_gate(per_case,
+    meta)` and exits 1 when its status is `FAIL`; a multi-rank UT runs `mp_harness.py --max-extra-mem-mb
+    <budget>`, which measures and gates every rank itself. Both print `GEAK_EXTRA_MEM_MB=...` and
+    `MEMORY: PASS|FAIL`. The largest-width prefill case must be among the timed cases (rule 6), since that is where
+    the headroom runs out.
 
 Record `"fusion_contract": true` in meta.json.
 
@@ -67,10 +82,11 @@ L4 adds its layer-level fields later.
     timing cases use;
   - `regime.speculative`: `{"algorithm", "num_draft_tokens"}` from the server flags, `null` without
     speculative decoding;
-  - `acceptance`: `{"min_speedup", "exact_outputs", "noise_bound"}`: the lowest weighted speedup a
+  - `acceptance`: `{"min_speedup", "exact_outputs", "noise_bound", "max_extra_mem_mb"}`: the lowest weighted speedup a
     hand-back must reach at this UT (1.0 unless `OPERATOR_CONSTRAINTS` says otherwise: the e2e A/B
     decides the rest), the outputs that must match bit for bit (in-place writes such as a KV-cache slot;
-    `[]` when none), and the measured noise of the baseline against itself (`run/self_noise.json`).
+    `[]` when none), the measured noise of the baseline against itself (`run/self_noise.json`), and the
+    per-rank device-memory budget of rule 10 (`run/mem_budget.json`).
 - **`analysis.json`**: the region's entry of the fusion analysis, as given in `FUSION_ANALYSIS` (or the
   `analysis` of the `FUSION_SCOPE` entry): why it is fused, at what level, the expected gains of both
   routes. Copy it; do not re-derive it.
@@ -86,7 +102,8 @@ L4 adds its layer-level fields later.
   from the evidence under `run/` (`run/ut_result.json`, `run/self_noise.json`, `run/controls_result.json`):
   `{"stock_passes": true, "max_err_over_tol": <max err of the unchanged kernel_src/ ÷ tol, must be ≤ 0.1>,
   "stock_speedup": <weighted speedup of the unchanged kernel_src/, must be in 0.90–1.10>,
-  "controls": {"<name>": "fail" | "pass", ...} (every `must_fail` control "fail"), "ok": true, "evidence": [<run/ files>]}`.
+  "controls": {"<name>": "fail" | "pass", ...} (every `must_fail` control "fail"), "memory": "PASS" (the unchanged
+  kernel_src/ is within `max_extra_mem_mb`, its extra about 0), "ok": true, "evidence": [<run/ files>]}`.
   The unchanged `kernel_src/` passes every check, its error is at most 0.1·tol and its speedup is 0.90–1.10;
   every negative control is judged as `controls.json` says. A task whose self-check is not `ok` is not delivered.
 
@@ -129,8 +146,8 @@ communication, so its seam spans ranks. The task dir is the same; these parts ar
 Whoever implements the region hands back one directory (`scripts/fusion_handback.py`): `kernel_src/` (the
 only change), `support.json` (`phases`, `m_range` or `widths`, `dtypes`, `refusals`: where it engages and
 where it falls back to the stock path; `required_gpu_count` for an L3 MegaKernel), `init.py` (optional),
-`ut_result.json` (this UT's result on it) and `notes.md`. A GEAK kernel lane produces it through the fusion-kernel skill. KernelFusion checks it against
-this task dir (`acceptance.min_speedup`, the candidate_bind file) before the e2e A/B.
+`ut_result.json` (this UT's result on it, with `extra_mem_mb` from its memory gate) and `notes.md`. A GEAK kernel lane produces it through the fusion-kernel skill. KernelFusion checks it against
+this task dir (`acceptance.min_speedup`, `acceptance.max_extra_mem_mb`, the candidate_bind file) before the e2e A/B.
 
 ## AgentX: the kernel-extract skill (PHASE=prepare)
 

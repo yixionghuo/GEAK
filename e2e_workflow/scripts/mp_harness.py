@@ -10,8 +10,14 @@ of each rank, then the max over ranks), and each case is timed per rank and redu
     case <sig>: <baseline_ms> ms / <candidate_ms> ms / <speedup>x
     GEAK_GEOMEAN_SPEEDUP=<x>
     GEAK_WEIGHTED_SPEEDUP=<x>          (when cases carry weights)
+    GEAK_EXTRA_MEM_MB=<mb> budget_mb=<mb|none> worst=<sig>
+    MEMORY: PASS|FAIL|UNMEASURED
 
-Exit 0 only when every rank of every case is within tolerance. The cases module (``--cases``, a .py file in
+Exit 0 only when every rank of every case is within tolerance and, when a memory budget is set
+(--max-extra-mem-mb, else MP_HARNESS_MAX_EXTRA_MEM_MB, else the cases module's MAX_EXTRA_MEM_MB, normally
+meta.acceptance.max_extra_mem_mb), the candidate's extra device memory over the baseline stays within it. Each
+leg's FIRST call of a case is measured (torch-allocator peak and the device's free-memory drop, which also sees
+IPC / symmetric buffers allocated outside torch); the extra of a case is the worst rank's. The cases module (``--cases``, a .py file in
 the task) defines, per rank:
 
     CASES = [{"sig": "decode_bs8", "weight": 0.7}, ...]       (or cases() returning that list)
@@ -91,6 +97,27 @@ def _sync(device):
         torch.cuda.synchronize()
 
 
+def _mem_call(fn, device):
+    """(outputs, {"peak_mb", "device_mb"}) of one call; {} off GPU."""
+    import torch
+    if not str(device).startswith("cuda"):
+        return fn(), {}
+    torch.cuda.synchronize()
+    free0 = torch.cuda.mem_get_info()[0]
+    alloc0 = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    out = fn()
+    torch.cuda.synchronize()
+    return out, {"peak_mb": max(0.0, (torch.cuda.max_memory_allocated() - alloc0) / 2 ** 20),
+                 "device_mb": max(0.0, (free0 - torch.cuda.mem_get_info()[0]) / 2 ** 20)}
+
+
+def _extra(mb, mc):
+    if not mb or not mc:
+        return None
+    return round(max(mc["peak_mb"] - mb["peak_mb"], mc["device_mb"] - mb["device_mb"], 0.0), 1)
+
+
 def _rank_main(rank, a):
     import torch
     import torch.distributed as dist
@@ -109,10 +136,13 @@ def _rank_main(rank, a):
         rows = []
         for case in _cases(mod):
             inputs = mod.make_inputs(case, ctx)
-            ref = mod.seam("baseline", case, _clone(inputs), ctx)
-            out = mod.seam("candidate", case, _clone(inputs), ctx)
+            xb, xc = _clone(inputs), _clone(inputs)
+            ref, mem_b = _mem_call(lambda: mod.seam("baseline", case, xb, ctx), device)
+            out, mem_c = _mem_call(lambda: mod.seam("candidate", case, xc, ctx), device)
             errs = [None] * world
             dist.all_gather_object(errs, _max_err(out, ref))
+            extras = [None] * world
+            dist.all_gather_object(extras, _extra(mem_b, mem_c))
             ms = {}
             for leg in ("baseline", "candidate"):
                 for _ in range(a["warmup"]):
@@ -129,10 +159,16 @@ def _rank_main(rank, a):
                 dist.all_gather_object(per, mine)
                 ms[leg] = max(per)
             rows.append({"sig": str(case.get("sig")), "weight": case.get("weight"), "per_rank_err": errs,
-                         "max_err": max(errs), "baseline_ms": ms["baseline"], "candidate_ms": ms["candidate"]})
+                         "max_err": max(errs), "baseline_ms": ms["baseline"], "candidate_ms": ms["candidate"],
+                         "per_rank_extra_mem_mb": extras,
+                         "extra_mem_mb": max([x for x in extras if x is not None], default=None)})
         if rank == 0:
+            budget = a.get("max_extra_mem_mb")
+            if budget is None:
+                env = os.environ.get("MP_HARNESS_MAX_EXTRA_MEM_MB", "")
+                budget = float(env) if env else getattr(mod, "MAX_EXTRA_MEM_MB", None)
             with open(a["result_tmp"], "w") as fh:
-                json.dump({"tol": tol, "cases": rows}, fh)
+                json.dump({"tol": tol, "cases": rows, "budget_mb": budget}, fh)
         dist.barrier()
     finally:
         dist.destroy_process_group()
@@ -144,15 +180,17 @@ def _free_port():
         return s.getsockname()[1]
 
 
-def run(cases, world_size, backend="gloo", device="cpu", tol=None, iters=10, warmup=2, timeout_s=300, out=None):
+def run(cases, world_size, backend="gloo", device="cpu", tol=None, iters=10, warmup=2, timeout_s=300, out=None,
+        max_extra_mem_mb=None):
     """Run every rank, then return the result dict (also written to ``out``)."""
     import torch.multiprocessing as mp
     tmp = tempfile.NamedTemporaryFile(prefix="mp_harness_", suffix=".json", delete=False)
     tmp.close()
     a = {"cases": os.path.abspath(cases), "world_size": world_size, "backend": backend, "device": device,
          "tol": tol, "iters": iters, "warmup": warmup, "timeout_s": timeout_s, "port": _free_port(),
-         "result_tmp": tmp.name}
-    res = {"world_size": world_size, "backend": backend, "cases": [], "correctness": "fail", "error": ""}
+         "result_tmp": tmp.name, "max_extra_mem_mb": max_extra_mem_mb}
+    res = {"world_size": world_size, "backend": backend, "cases": [], "correctness": "fail", "error": "",
+           "memory": "unmeasured", "extra_mem_mb": None, "budget_mb": None}
     ctx = mp.start_processes(_rank_main, args=(a,), nprocs=world_size, join=False, start_method="spawn")
     deadline = time.monotonic() + timeout_s * 2 + 60
     try:
@@ -164,6 +202,12 @@ def run(cases, world_size, backend="gloo", device="cpu", tol=None, iters=10, war
         res.update(body, error="")
         ok = all(c["max_err"] <= body["tol"] for c in body["cases"]) and bool(body["cases"])
         res["correctness"] = "pass" if ok else "fail"
+        mem = [(c["sig"], c["extra_mem_mb"]) for c in body["cases"] if c.get("extra_mem_mb") is not None]
+        if mem:
+            worst = max(mem, key=lambda x: x[1])
+            b = body.get("budget_mb")
+            res.update(extra_mem_mb=worst[1], memory_worst=worst[0],
+                       memory="fail" if (isinstance(b, (int, float)) and b > 0 and worst[1] > b) else "pass")
     except Exception as e:  # a failed or hung rank is a FAIL with its reason, never a hang
         for p in ctx.processes:
             if p.is_alive():
@@ -193,6 +237,10 @@ def report(res):
     lines.append(f"GEAK_GEOMEAN_SPEEDUP={res['geomean_speedup']:.4f}")
     if "weighted_speedup" in res:
         lines.append(f"GEAK_WEIGHTED_SPEEDUP={res['weighted_speedup']:.4f}")
+    b = res.get("budget_mb")
+    lines.append(f"GEAK_EXTRA_MEM_MB={res.get('extra_mem_mb')} budget_mb={b if b else 'none'} "
+                 f"worst={res.get('memory_worst', '')}")
+    lines.append(f"MEMORY: {str(res.get('memory', 'unmeasured')).upper()}")
     return lines
 
 
@@ -208,10 +256,13 @@ def main(argv=None):
     p.add_argument("--warmup", type=int, default=2)
     p.add_argument("--timeout-s", type=int, default=300, help="process-group init and collective timeout")
     p.add_argument("--out", default=None, help="result JSON")
+    p.add_argument("--max-extra-mem-mb", type=float, default=None,
+                   help="per-rank budget for the candidate's extra device memory (meta.acceptance.max_extra_mem_mb)")
     a = p.parse_args(argv)
-    res = run(a.cases, a.world_size, a.backend, a.device, a.tol, a.iters, a.warmup, a.timeout_s, a.out)
+    res = run(a.cases, a.world_size, a.backend, a.device, a.tol, a.iters, a.warmup, a.timeout_s, a.out,
+              a.max_extra_mem_mb)
     print("\n".join(report(res)), flush=True)
-    return 0 if res["correctness"] == "pass" else 1
+    return 0 if res["correctness"] == "pass" and res.get("memory") != "fail" else 1
 
 
 if __name__ == "__main__":
