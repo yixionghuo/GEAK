@@ -90,6 +90,27 @@ while :; do
     _stop_dir="$(dirname "$_stop_dir")"
 done
 
+# An abandoned lane is fenced: when its workflow gave up on it (a hung-agent guard, a failed setup, a lane cap),
+# scripts/fence_lane.sh writes .geak_abandoned in its eval dir. An agent of that lane still running in the
+# background must not take GPUs any more (it would time the next lane's or the e2e A/B's GPUs), so a command
+# whose working directory or arguments lie under a fenced dir is refused (exit 75) before any lock is taken.
+_geak_fence() {
+    local w d
+    for w in "$PWD" $*; do
+        case "$w" in /*) ;; *) continue ;; esac
+        d="$w"
+        while [ -n "$d" ] && [ "$d" != "/" ]; do
+            if [ -e "$d/.geak_abandoned" ]; then echo "$d"; return 0; fi
+            d="$(dirname "$d")"
+        done
+    done
+    return 1
+}
+if _fenced_dir="$(_geak_fence "$@")"; then
+    echo "ERROR: $_fenced_dir is an abandoned lane (.geak_abandoned): its workflow no longer reads this command; not run" >&2
+    exit 75
+fi
+
 # Source provenance is checked before executing any command and again on exit:
 # generated builders can recreate a stale overlay during the command itself.
 # Exit 86 invalidates all output from that invocation, even if it printed PASS.
