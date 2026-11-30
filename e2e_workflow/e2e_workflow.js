@@ -3858,6 +3858,14 @@ async function kfPrepareRegions(prepared, throughput) {
   log(`[kf] region UTs: ${fused.length} of ${picks.length} recommended region(s) joined the prepared inventory.`);
   return prepared;
 }
+// A resume that carries the fusion profile but no region in its queue (a finished run resumed at HeadKernel,
+// so its regions were consumed, or its region UTs need rebuilding) prepares the recommended regions' UTs again
+// from the saved evidence, as the AgentX setup path does after the fusion profile. Returns the kernel queue.
+async function kfResumeRegions(strategy, heads, kernels, throughput) {
+  if (!kfRegions.size || !(kfRecord.recommended || []).length || kernels.some((k) => kfRegionOf(k))) return kernels;
+  const withRegions = await kfPrepareRegions({ ...(strategy || {}), head_candidates: heads, kernel_candidates: kernels }, throughput);
+  return (withRegions.kernel_candidates || []).slice();
+}
 // AgentX: a single-kernel target KernelExtract deferred (for budget) whose analysis estimate reaches
 // HEAD_MULTI_MIN_PCT gets its UT now, scoped to that one task, so HeadKernel can rank it with the others. A target
 // that needs several GPUs stays deferred: head lanes lease one GPU (only L3 MegaKernel regions run on a group).
@@ -5156,6 +5164,7 @@ print(json.dumps(res))
     kernelQueue = strategy.kernel_candidates.slice();
     if (KF_ON) kernelQueue = kfMerge(kernelQueue, (ST.kernelQueue || []).filter((k) => kfRegionOf(k) && !unusable(k)));
   }
+  if (KF_ON && KERNEL_EXTRACT_ON && (want('head') || want('kernel'))) kernelQueue = await kfResumeRegions(strategy, headQueue, kernelQueue, ST.throughput || BASELINE_TPUT);
   log(`Loaded carried state: EVAL_DIR=${EVAL_DIR}, baseline ${BASELINE_TPUT}, flags='${curFlags}', env='${curEnv}', ${headQueue.length} head + ${kernelQueue.length} kernel candidates.`);
 }
 
