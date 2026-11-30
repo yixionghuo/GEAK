@@ -105,7 +105,7 @@ test('a region UT and its lane are held to the memory budget', () => {
   assert.match(src, /MEM_BUDGET_SCRIPT: KF_MEM_BUDGET_SCRIPT/);
   assert.match(src, /meta\.acceptance\.max_extra_mem_mb/);
   const contract = read('roles/_fragments/fusion_ut_contract.md');
-  assert.match(contract, /7\. Hold the candidate to the served process's MEMORY HEADROOM/);
+  assert.match(contract, /10\. Hold the candidate to the served process's MEMORY HEADROOM/);
   assert.match(contract, /harness_lib\.memory_gate\(per_case,\s+meta\)/);
   assert.match(contract, /mp_harness\.py --max-extra-mem-mb/);
 });

@@ -637,7 +637,7 @@ const DEEP_FINAL_ACCURACY_LIMIT = parseInt(A.deep_final_accuracy_limit != null ?
 const ACCURACY_GATE = String(A.accuracy_gate || 'none').trim();          // 'none' | 'gsm8k'
 const ACCURACY_LIMIT = parseInt(A.accuracy_limit != null ? A.accuracy_limit : 200, 10); // sampled gsm8k subset size
 const ACCURACY_TOL = parseFloat(A.accuracy_tol != null ? A.accuracy_tol : 0.01);        // allowed absolute exact_match drop vs baseline
-// A sampled miss within ACCURACY_MARGINAL_BAND is subset noise: it is decided again on ACCURACY_FULL_LIMIT items.
+// A sampled miss within ACCURACY_MARGINAL_BAND is re-decided on ACCURACY_FULL_LIMIT items.
 const ACCURACY_FULL_LIMIT = parseInt(A.accuracy_full_limit != null ? A.accuracy_full_limit : 1319, 10);
 const ACCURACY_MARGINAL_BAND = parseFloat(A.accuracy_marginal_band != null ? A.accuracy_marginal_band : 0.02);
 const ACCURACY_ESCALATION = ACCURACY_FULL_LIMIT > ACCURACY_LIMIT && ACCURACY_MARGINAL_BAND > 0
@@ -2641,9 +2641,7 @@ function reusePreparedUT(kernel) {
     smoke: 'pass', unittest_smoke: 'pass' };
 }
 
-// AgentX: a prepared UT froze its baseline before anything was banked. When a banked win changes its seam's module
-// (or source file), the UT is re-frozen on CURRENT_OVERLAY first (roles/_fragments/rebase_ut.md); failing that, the
-// candidate is skipped, never timed against code the server no longer runs.
+// A prepared UT whose seam module/file a banked win changed is re-frozen on CURRENT_OVERLAY (rebase_ut.md), else skipped.
 const REBASE_OVERLAPPING_UT = String(A.rebase_overlapping_ut != null ? A.rebase_overlapping_ut : 'true') !== 'false';
 const seamModuleOf = (spec) => String(spec || '').split(':')[0].trim();
 const modulesOverlap = (a, b) => !!a && !!b && (a === b || a.startsWith(`${b}.`) || b.startsWith(`${a}.`));
@@ -3190,8 +3188,7 @@ if (FAST_MODE && typeof setTimeout === 'function' && FAST_HEAD_DEADLINE_MS > 0) 
 // implementation cap (ABL_NESTED_CAP_MS, set by the head loop; null = none) and the trace-replay
 // reserve bound. On expiry it resolves null, which callers treat as "no kernel".
 let ABL_NESTED_CAP_MS = null;
-// A lane given up on (null or thrown: failed setup, guard, cap) is fenced: scripts/fence_lane.sh stops its
-// background agents' commands and makes gpu_lock.sh refuse any later one, so they never touch the next timing.
+// A lane given up on is fenced (fence_lane.sh): its leftover commands stop and gpu_lock.sh refuses new ones.
 const LANE_FENCE_SCHEMA = obj({ out: { type: 'string' } }, []);
 const fenceLane = (a, label) => safeAgent(`Run EXACTLY this command and nothing else; return {"out": <its last line>}:
 \`\`\`bash
@@ -5233,8 +5230,7 @@ print(json.dumps(res))
     kernelQueue = strategy.kernel_candidates.slice();
     if (KF_ON) kernelQueue = kfMerge(kernelQueue, (ST.kernelQueue || []).filter((k) => kfRegionOf(k) && !unusable(k)));
   }
-  // A carried state with no fusion profile (a resume from the KernelExtract evidence of an earlier run) runs the
-  // fusion profile, its region UTs and the deferred-head UTs here, as Setup would have.
+  // No fusion profile in the carried state: run it, its region UTs and the deferred-head UTs, as Setup would.
   if (KF_ON) {
     if (KERNEL_EXTRACT_ON && kfRecord.status === 'not_run' && (want('head') || want('kernel'))) {
       let s = { deferred_tasks: profile.deferred_tasks || [], failed_tasks: profile.failed_tasks || [], ...(strategy || {}),
@@ -6671,8 +6667,7 @@ if (want('head') && headQueue.length && HEAD_BUDGET > 0) {
 // ===========================================================================
 // Floor: below MIN_KERNEL_TASKS dispatched tasks the noImprove early-stop is off (an empty plan still
 // stops). TIME_DEADLINE_HIT (set only with time_budget_s) stops new milestones, even below the floor.
-// One milestone's lanes share GPU_LIST: a multi-GPU lane (an L3 MegaKernel group) runs alone, single-GPU lanes
-// one per GPU; the rest stay queued for the next milestone (AgentX keeps going while its prepared queue lasts).
+// A milestone batch: a multi-GPU lane runs alone, else one lane per GPU; the rest wait for the next milestone.
 const laneGpus = (c) => (KF_ON && kfMegaN(kfRegionOf(c))) || Math.max(1, parseInt(c.required_gpu_count, 10) || 1);
 function laneBatch(cs) {
   const out = [];
@@ -7480,7 +7475,7 @@ if (E2E_WARM_START_ON && KB_DIMS && KB_DIMS.gfx && want('final') && EVAL_DIR &&
 if (EVAL_DIR && LLM_STATS) {
   try {
     // `instance` (the eval dir) lets the parser dedupe a nested timeline reached twice without merging two lanes;
-    // `route_attempts` persists the routing seam's per-attempt record ([] when routing is off; cost stays in transcripts).
+    // `route_attempts`: the routing seam's per-attempt record ([] when routing is off).
     const tlJson = JSON.stringify({ ...LLM_TL, instance: EVAL_DIR,
       ...(typeof __routeAttempts !== 'undefined' && __routeAttempts.length ? { route_attempts: __routeAttempts } : {}) });
     const tlPath = `${EVAL_DIR}/reports/trace/agent_timeline.json`;
