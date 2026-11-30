@@ -78,6 +78,34 @@ SGLANG_DECODE_RE = re.compile(
 )
 
 
+# MuseSpark / hybrid-SWA sglang scheduler dialect. Prefill carries separate
+# "full token usage" and "swa token usage"; decode reports "#full token" and
+# "#swa token" instead of a single "#token". Additive: does not alter the base
+# sglang-scheduler dialect above.
+MUSESPARK_PREFILL_RE = re.compile(
+    r"^\[(?P<ts>[\d\-]+ [\d:]+(?:\.\d+)?) (?:TP|DP)(?P<rank>\d+)[^\]]*\] Prefill batch[,.] "
+    r"#new-seq: (?P<new_seq>\d+), #new-token: (?P<new_token>\d+), "
+    r"#cached-token: (?P<cached_token>\d+), "
+    r"(?:full token usage: (?P<full_usage>[\d.]+), )?"
+    r"(?:swa token usage: (?P<swa_usage>[\d.]+), )?"
+    r"#running-req: (?P<running>\d+), #queue-req: (?P<queue>\d+)"
+    r"(?:, #pending-token: (?P<pending>\d+))?"
+    r"(?:, cuda graph: (?P<graph>\w+))?"
+)
+
+MUSESPARK_DECODE_RE = re.compile(
+    r"^\[(?P<ts>[\d\-]+ [\d:]+(?:\.\d+)?) (?:TP|DP)(?P<rank>\d+)[^\]]*\] Decode batch[,.] "
+    r"#running-req: (?P<running>\d+), #full token: (?P<token>\d+), "
+    r"(?:full token usage: (?P<full_usage>[\d.]+), )?"
+    r"(?:#swa token: (?P<swa_token>\d+), )?"
+    r"(?:swa token usage: (?P<swa_usage>[\d.]+), )?"
+    r"(?:accept len: (?P<accept_len>[\d.]+), )?"
+    r"(?:accept rate: (?P<accept_rate>[\d.]+), )?"
+    r"(?:cuda graph: (?P<graph>\w+), )?"
+    r"gen throughput \(token/s\): (?P<gen_tps>[\d.]+), #queue-req: (?P<queue>\d+)"
+)
+
+
 def _ts(s):
     s = s.strip()
     for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
@@ -115,8 +143,36 @@ def _sglang_decode(line):
                 cuda_graph=_b(m.group("graph")))
 
 
+def _musespark_prefill(line):
+    m = MUSESPARK_PREFILL_RE.match(line)
+    if not m:
+        return None
+    return dict(kind="prefill", rank=int(m.group("rank")), ts=_ts(m.group("ts")),
+                new_seq=int(m.group("new_seq")), new_token=int(m.group("new_token")),
+                cached_token=int(m.group("cached_token")),
+                running=int(m.group("running")), queue=int(m.group("queue")),
+                cuda_graph=_b(m.group("graph")))
+
+
+def _musespark_decode(line):
+    m = MUSESPARK_DECODE_RE.match(line)
+    if not m:
+        return None
+    acc = m.group("accept_len")
+    swa = m.group("swa_token")
+    rec = dict(kind="decode", rank=int(m.group("rank")), ts=_ts(m.group("ts")),
+               running=int(m.group("running")), token=int(m.group("token")),
+               accept_len=float(acc) if acc else 1.0,
+               gen_tps=float(m.group("gen_tps")), queue=int(m.group("queue")),
+               cuda_graph=_b(m.group("graph")))
+    if swa is not None:
+        rec["swa_token"] = int(swa)
+    return rec
+
+
 LOG_DIALECTS = [
     ("sglang-scheduler", [_sglang_prefill, _sglang_decode]),
+    ("musespark-sglang", [_musespark_prefill, _musespark_decode]),
 ]
 
 # A line that is plausibly a scheduler batch line. Used only to tell "this log has
