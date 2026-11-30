@@ -2279,8 +2279,13 @@ function canonicalDeviceKernel(s) {
   // A leftover opener never closes (the name was elided mid-template), so the name is what precedes
   // it. Gaps left by removed groups are closed around `::` (`at::native:: ::CatArray...`).
   const cut = stripped.split(/[<([]/)[0].trim().replace(/\s*::\s*/g, '::');
-  const match = /^[\w:]+/.exec(cut.replace(/^void\s+/, ''));
-  return match ? match[0].split('::').pop().toLowerCase().replace(/[^a-z0-9_]+/g, '') : '';
+  // `.` qualifies too: device_kernel is often a Python path (`aiter.fused_moe.fused_moe`), and stopping
+  // at the first dot collapsed every aiter op to `aiter`, so unrelated ops matched each other. A trailing
+  // ellipsis (an elided name) and an AMDGPU `.kd` descriptor suffix are not qualification.
+  const match = /^[\w:.]+/.exec(cut.replace(/^void\s+/, ''));
+  if (!match) return '';
+  const token = match[0].replace(/\.+$/, '').replace(/\.kd$/i, '');
+  return token.split('::').pop().split('.').pop().toLowerCase().replace(/[^a-z0-9_]+/g, '');
 }
 // A name at the display limit ends mid-token (no word boundary follows). Called both ways: either
 // side may be the shortened one (heads carry short_name, traces the full symbol).

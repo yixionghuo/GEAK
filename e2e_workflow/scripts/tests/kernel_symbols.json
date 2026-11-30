@@ -68,10 +68,26 @@
       "symbol": "_fwd_grouped_kernel_stage1 [sliding_attention]",
       "canonical": "_fwd_grouped_kernel_stage1"
     },
-    { "real": true, "symbol": "main_kernel[prefill]", "canonical": "main_kernel" },
-    { "real": true, "symbol": "main_kernel [cluster B (long, ~34us)]", "canonical": "main_kernel" },
-    { "real": true, "symbol": "hgemm_bf16_32x64x256x3_SPK1 [qkv_proj]", "canonical": "hgemm_bf16_32x64x256x3_spk1" },
-    { "real": true, "symbol": "allreduce_prototype_twoshot@prefill", "canonical": "allreduce_prototype_twoshot" },
+    {
+      "real": true,
+      "symbol": "main_kernel[prefill]",
+      "canonical": "main_kernel"
+    },
+    {
+      "real": true,
+      "symbol": "main_kernel [cluster B (long, ~34us)]",
+      "canonical": "main_kernel"
+    },
+    {
+      "real": true,
+      "symbol": "hgemm_bf16_32x64x256x3_SPK1 [qkv_proj]",
+      "canonical": "hgemm_bf16_32x64x256x3_spk1"
+    },
+    {
+      "real": true,
+      "symbol": "allreduce_prototype_twoshot@prefill",
+      "canonical": "allreduce_prototype_twoshot"
+    },
     {
       "real": true,
       "_note": "rocprof spells memory ops with the direction after the operation",
@@ -84,9 +100,38 @@
       "symbol": "void at::native::(anonymous namespace)::CatArrayBatchedCopy<at::native::(anonymous namespace)::O",
       "canonical": "catarraybatchedcopy"
     },
-    { "symbol": "gemm_kernel<half", "canonical": "gemm_kernel" },
-    { "symbol": "<>", "canonical": "" },
-    { "symbol": "", "canonical": "" }
+    {
+      "symbol": "gemm_kernel<half",
+      "canonical": "gemm_kernel"
+    },
+    {
+      "symbol": "<>",
+      "canonical": ""
+    },
+    {
+      "symbol": "",
+      "canonical": ""
+    },
+    {
+      "symbol": "aiter.fused_moe.fused_moe",
+      "canonical": "fused_moe"
+    },
+    {
+      "symbol": "aiter.gemm_a8w8_blockscale",
+      "canonical": "gemm_a8w8_blockscale"
+    },
+    {
+      "symbol": "aiter.gemm_a8w8_blockscale(o_proj)",
+      "canonical": "gemm_a8w8_blockscale"
+    },
+    {
+      "symbol": "kernel_paged_attention_2d.kd",
+      "canonical": "kernel_paged_attention_2d"
+    },
+    {
+      "symbol": "_ZN7ck_tile6kentryILi2ENS_15MoeFlatmm...",
+      "canonical": "_zn7ck_tile6kentryili2ens_15moeflatmm"
+    }
   ],
   "matches": [
     {
@@ -127,15 +172,21 @@
     },
     {
       "why": "folding separators to _ stops '128, 4,' from reading as a prefix of '128, 48,'",
-      "a": "k<128, 4, at::native::gpu_k", "b": "k<128, 48, at::native::gpu_k", "match": false
+      "a": "k<128, 4, at::native::gpu_k",
+      "b": "k<128, 48, at::native::gpu_k",
+      "match": false
     },
     {
       "why": "real sglang neighbours: a name appearing inside another is a different kernel",
-      "a": "_fwd_kernel", "b": "_fwd_kernel_stage2", "match": false
+      "a": "_fwd_kernel",
+      "b": "_fwd_kernel_stage2",
+      "match": false
     },
     {
       "why": "a name embedded in another is not evidence of the same kernel",
-      "a": "gemm_kernel", "b": "fused_gemm_kernel_v2", "match": false
+      "a": "gemm_kernel",
+      "b": "fused_gemm_kernel_v2",
+      "match": false
     },
     {
       "why": "two unnamed-namespace kernels used to both reduce to 'void' and certify each other",
@@ -145,11 +196,15 @@
     },
     {
       "why": "a token this short appears inside unrelated kernels and is not evidence",
-      "a": "gemm", "b": "gemm_kernel_v2", "match": false
+      "a": "gemm",
+      "b": "gemm_kernel_v2",
+      "match": false
     },
     {
       "why": "a prefix that is not the display-limit truncation is a different kernel",
-      "a": "attention_kernel", "b": "attention_kernelbackward", "match": false
+      "a": "attention_kernel",
+      "b": "attention_kernelbackward",
+      "match": false
     },
     {
       "why": "a name cut at the 60-char display limit ends mid-token, so only a prefix rule can match it",
@@ -171,8 +226,33 @@
     },
     {
       "why": "real head row: a memcpy row and its own rocprof spelling",
-      "a": "Memcpy", "b": "Memcpy DtoD (Device -> Device)", "match": true
+      "a": "Memcpy",
+      "b": "Memcpy DtoD (Device -> Device)",
+      "match": true
     },
-    { "why": "an empty side is never evidence", "a": "", "b": "gemm_kernel", "match": false }
+    {
+      "why": "an empty side is never evidence",
+      "a": "",
+      "b": "gemm_kernel",
+      "match": false
+    },
+    {
+      "why": "two aiter ops named by Python path must not collapse to their shared package",
+      "a": "aiter.gemm_a8w8_blockscale",
+      "b": "aiter.fused_moe.fused_moe",
+      "match": false
+    },
+    {
+      "why": "a Python-path device_kernel matches its bare op name",
+      "a": "aiter.fused_moe.fused_moe",
+      "b": "fused_moe",
+      "match": true
+    },
+    {
+      "why": "a region's annotated member matches the head's Python-path kernel",
+      "a": "aiter.gemm_a8w8_blockscale(o_proj)",
+      "b": "aiter.gemm_a8w8_blockscale",
+      "match": true
+    }
   ]
 }
