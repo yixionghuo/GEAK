@@ -3319,6 +3319,11 @@ let bench = await agentT(
   }),
   { phase: 'Benchmark', label: 'benchmark_engineer', schema: UT_MR ? BENCH_SCHEMA_MR : BENCH_SCHEMA });
 if (MEGA && bench) for (const r of bench.baseline_launches || []) megaBaseLaunches[r.case] = r.launches;
+// A cut-off engineer may have saved COMMANDMENT.md and baseline_timing.json: read them back before failing.
+if (!MEGA && (!bench || !bench.baseline_per_case)) bench = await agentT(roleAgent('benchmark_engineer', 'recover',
+  'Return the baseline a previous benchmark engineer of this lane saved.', { WORKSPACE: CANONICAL, EVAL_DIR,
+    SKILL_DIR: WORKFLOW_DIR, GPU_ID: GPU_POOL, ANALYSIS: analysis, ...(WORKLOAD_SPEC_PATH ? { WORKLOAD_SPEC_PATH } : {}) }),
+  { phase: 'Benchmark', label: 'benchmark_engineer:recover', schema: UT_MR ? BENCH_SCHEMA_MR : BENCH_SCHEMA });
 if (!bench || !bench.baseline_per_case) {
   await stopLaneWork(EVAL_DIR, 'benchmark_engineer returned no baseline', 'Benchmark');
   throw new Error('Benchmark setup failed: no baseline recorded');

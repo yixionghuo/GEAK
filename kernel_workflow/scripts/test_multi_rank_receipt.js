@@ -300,6 +300,13 @@ async function sameAsMain(name, args, answers, expected, what) {
   ok(!diff.length, what, diff.slice(0, 6).join('; '));
   return m;
 }
+// A lane whose benchmark engineer returned no baseline first asks benchmark_engineer:recover for the baseline a
+// cut-off engineer saved (main fails at once); everything else is main's.
+function withoutRecover(v) {
+  const i = v.calls.findIndex((c) => c.label === 'benchmark_engineer:recover');
+  ok(i > 0 && v.calls[i - 1].label === 'benchmark_engineer', 'a missing baseline is recovered before the lane fails');
+  return { ...v, calls: v.calls.filter((_, k) => k !== i) };
+}
 // For a run that must be main's: its own view with main's Setup schema.
 function plainAsMain(run, where) {
   const v = view(run);
@@ -340,7 +347,7 @@ const itemsOf = (schema, key) => schema.properties[key].items;
     const nb = await runLane(BODY, SINGLE, answers);
     ok(nb.error && nb.error.message === 'Benchmark setup failed: no baseline recorded' && nb.calls.at(-1).label === 'stop:lane',
        'no baseline: the stop step runs last, then the lane fails with main\'s error', nb.error && nb.error.message);
-    await sameAsMain('single_no_baseline', SINGLE, answers, plainAsMain(nb, 'single-GPU, no baseline'),
+    await sameAsMain('single_no_baseline', SINGLE, answers, withoutRecover(plainAsMain(nb, 'single-GPU, no baseline')),
       'single-GPU without a baseline: main\'s lane');
   }
 
@@ -463,7 +470,7 @@ const itemsOf = (schema, key) => schema.properties[key].items;
     ok(nbNeg.error && nbNeg.error.message === 'Benchmark setup failed: no baseline recorded' &&
        nbNeg.calls.at(-1).label === 'stop:lane' && nbNeg.call('benchmark_engineer').schema === nbNeg.exposed.BENCH_SCHEMA_MR,
        'wf_neg without a baseline: the multi-rank schema was asked, the stop step runs last, main\'s error');
-    await sameAsMain('wf_neg_no_baseline', WF_NEG, { 'benchmark_engineer': null }, asMain(nbNeg, mainBlock),
+    await sameAsMain('wf_neg_no_baseline', WF_NEG, { 'benchmark_engineer': null }, withoutRecover(asMain(nbNeg, mainBlock)),
       'wf_neg without a baseline: the same differences from main only');
     const prof = await runLane(BODY, { ...WF_NEG, profile: 'on' });
     ok(!neg.call('profile_engineer:baseline') && prof.call('profile_engineer:baseline') &&
