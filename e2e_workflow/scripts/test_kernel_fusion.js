@@ -331,6 +331,11 @@ ok(lmm.mode === 'mega' && lmm.region_ut && lmm.region_ut === lmm.kernel_path && 
   lmm.gpus_per_job === 2 && lmm.gpu_ids === '0,1' && /optimized by mode=mega on the region UT/.test(lmm.task) &&
   !lmm.task.includes('MEGA_SKILL_LINK') && !('mode' in laneOf(mm, 'kf_c2')) && !('mode' in lm),
   'kf_mega_mode: a Mega lane is kernel_lane mode=mega on its region UT with kf_mega_args; other lanes and the default are unchanged');
+ok(lmm.budget !== 99 && lmm.gpu_ids === '0,1' && names(mm).includes('kf_c5'),
+  'kf_mega_args passes only mega_* keys (no override of the lane\'s GPUs or budget); a delivered mega lane is banked');
+const mn = run('on_agentx_mega_megamode_nodeliver');
+ok(laneOf(mn, 'kf_c5').mode === 'mega' && !names(mn).includes('kf_c5') && names(mn).includes('kf_c2'),
+  'kf_mega_mode: a mega lane without a selected finalist (mega_deliverable false) is not banked, whatever its final_patch');
 ok(promptOf(mg, 'handback kf_c5').includes('"required_gpu_count":2') && names(mg).includes('kf_c5'),
   'Mega: the hand-back states the ranks, and the region is A/B\'d and banked like any other');
 ok(kfOf(mg).unprepared.some((u) => u.id === 'c6' && u.reason === 'mega_needs_4_gpus') &&

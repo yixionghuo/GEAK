@@ -2981,7 +2981,7 @@ const fenced = (p, a, label) => p.then(async (r) => { if (r == null) await fence
   async (e) => { await fenceLane(a, label); throw e; });
 async function fastBoundedWorkflow(ref, wfArgs, label) {
   if (laneWindowShort(`nested kernel workflow ${label || ''}`)) return null;
-  wfArgs = { ...wfArgs, ...(await laneDeadlineArgs(label, 'HeadKernel')) };
+  wfArgs = megaLaneFit({ ...wfArgs, ...(await laneDeadlineArgs(label, 'HeadKernel')) });
   // noteKernelKB returns `r` unchanged, so the caller's null-guards are untouched.
   const p = workflow(ref, laneArgs(wfArgs)).then((r) => noteKernelKB(r, label));
   const ablCap = ABL('B4') && ABL_NESTED_CAP_MS != null ? ABL_NESTED_CAP_MS : null;
@@ -3000,7 +3000,7 @@ async function fastBoundedWorkflow(ref, wfArgs, label) {
 // Milestone lanes: the trace-replay reserve bound alone.
 async function reserveBoundedWorkflow(ref, wfArgs, label) {
   if (laneWindowShort(`nested kernel workflow ${label || ''}`)) return null;
-  wfArgs = { ...wfArgs, ...(await laneDeadlineArgs(label, 'Milestone')) };
+  wfArgs = megaLaneFit({ ...wfArgs, ...(await laneDeadlineArgs(label, 'Milestone')) });
   const p = workflow(ref, laneArgs(wfArgs)).then((r) => noteKernelKB(r, label));
   const capMs = laneReserveCapMs();
   if (typeof setTimeout !== 'function' || !(capMs > 0)) return fenced(p, wfArgs, label);
@@ -3467,11 +3467,19 @@ const KF_KERNEL_SKILL = `${WORKFLOW_DIR}/knowledge/kernel_fusion_skills/fusion-k
 // How to write an L3 MegaKernel: a link the operator replaces with the Mega skill's address or file.
 const KF_MEGA_SKILL = String(A.kf_mega_skill || `${KF_COOPT_DIR}/MEGA_SKILL_LINK.md`);
 // args.kf_mega_mode=true: an L3 MegaKernel region's lane is kernel_lane.js mode=mega on its region UT (region_ut);
-// mode=mega reads the UT itself. args.kf_mega_args (an object) adds mode=mega args, e.g. mega_candidate_timeout_s.
+// mode=mega reads the UT itself. args.kf_mega_args (an object) adds mode=mega args, e.g. mega_candidate_timeout_s;
+// only mega_* keys pass, so it cannot override the lane's GPUs, budget or paths.
 const KF_MEGA_MODE = String(A.kf_mega_mode || 'false') === 'true';
-const KF_MEGA_ARGS = A.kf_mega_args && typeof A.kf_mega_args === 'object' ? A.kf_mega_args : {};
+const KF_MEGA_ARGS = Object.fromEntries(Object.entries(A.kf_mega_args && typeof A.kf_mega_args === 'object'
+  ? A.kf_mega_args : {}).filter(([k]) => /^mega_/.test(k)));
 const kfMegaLaneArgs = (c, taskDir) => (KF_MEGA_MODE && taskDir && kfMegaN(kfRegionOf(c))
   ? { ...KF_MEGA_ARGS, mode: 'mega', region_ut: taskDir } : {});
+// mode=mega always returns a final_patch path; only a selected, validated finalist (mega_deliverable) is a result.
+const megaLaneShipped = (r) => !r || r.mode !== 'mega' || r.mega_deliverable === true;
+// mode=mega runs on its own modeled clock and re-tests its finalist at the end: fit that clock inside the window
+// the lane may run, so the e2e reserve never abandons the lane before its finalist is selected.
+const megaLaneFit = (a) => (a.mode !== 'mega' || !agentxGuardsOn() ? a : { ...a, mega_time_budget_s:
+  Math.max(1800, Math.min(Number(a.mega_time_budget_s) || Infinity, Math.floor(searchWindowMs() / 1000) - 600)) });
 
 const KF_CANDIDATE_SCHEMA = obj({
   id: { type: 'string' },
@@ -3975,7 +3983,7 @@ async function kfSlotCand(h, k, onWinner) {
   // The head's own basis: workload-weighted, as its other candidates are ranked.
   const iso = !r ? 0 : KERNEL_EXTRACT_ON ? (r.final_weighted ?? r.final_speedup ?? 0)
     : (r.final_weighted != null ? r.final_weighted : r.final_geomean);
-  if (!(iso > 1.0) || !r.final_patch) return fail(`no isolated speedup (${r ? r.reason || r.validation_status : 'lane not run'})`);
+  if (!(iso > 1.0) || !r.final_patch || !megaLaneShipped(r)) return fail(`no isolated speedup (${r ? r.reason || r.validation_status : 'lane not run'})`);
   const hbWhy = await kfHandbackGate(c, x.task_dir, { ...r, final_weighted: iso }, 'HeadKernel');
   if (hbWhy) return fail(`hand-back rejected (${hbWhy.slice(0, 300)})`);
   log(`  ${tag}: fused kernel ${iso.toFixed(2)}x weighted; it joins ${h.short_name}'s candidates.`);
@@ -6460,7 +6468,7 @@ while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET &&
       if (r == null && IS_AGENTX) {
         return { c, skip: true, paused: true, reason: 'kernel lane not run to completion before the final reserve' };
       }
-      kl = { ran: true, kernel_eval_dir: r.eval_dir, final_patch: r.final_patch,
+      kl = { ran: true, kernel_eval_dir: r.eval_dir, final_patch: megaLaneShipped(r) ? r.final_patch : '',
         final_geomean: r.final_geomean,
         isolated_speedup: KERNEL_EXTRACT_ON ? (r.final_weighted ?? r.final_speedup ?? 0) : r.final_geomean,
         validation_status: r.validation_status,

@@ -227,7 +227,9 @@ const workflow = async (ref, wfArgs) => {
   const iso = { kf_c1: 1.4, kf_c2: 1.3, kf_c4: 1.5 }[short] || 1.1;
   return { eval_dir: `${EV}/kernels/_exp/${short}`, final_patch: `${EV}/kernels/_exp/${short}/final_patch.diff`,
     final_geomean: iso, final_weighted: iso, final_speedup: iso, validation_status: 'accepted', winner: { source: 'triton' },
-    report_path: `${EV}/kernels/_exp/${short}/tech_lead_report.md` };
+    report_path: `${EV}/kernels/_exp/${short}/tech_lead_report.md`,
+    // A mode=mega lane reports whether it selected a finalist; *_nodeliver: it did not.
+    ...(wfArgs.mode === 'mega' ? { mode: 'mega', mega_deliverable: !scenario.includes('nodeliver') } : {}) };
 };
 const args = {
   workflow_dir: WF_DIR, kernel_workflow_dir: path.resolve(WF_DIR, '..', 'kernel_workflow'),
@@ -244,7 +246,7 @@ const args = {
   ...(scenario.includes('budget1') ? { head_budget: 1 } : {}),
   ...(scenario.includes('rule') ? {} : { head_multi_min_pct: 0, kf_stack_on_head: 'false' }),
   ...(scenario.includes('levels') ? { kf_implementable_levels: 'L1,L2' } : {}),
-  ...(scenario.includes('megamode') ? { kf_mega_mode: 'true', kf_mega_args: { mega_candidate_timeout_s: 7200 } } : {}),
+  ...(scenario.includes('megamode') ? { kf_mega_mode: 'true', kf_mega_args: { mega_candidate_timeout_s: 7200, gpu_ids: '9', budget: 99 } } : {}),
   ...(scenario === 'on_setup' ? { phases: 'setup' } : {}),
   ...(scenario === 'on_resume' ? { phases: 'kernel,final',
     state: JSON.parse(await readFile(process.env.KF_MOCK_STATE, 'utf8')) } : {}),
