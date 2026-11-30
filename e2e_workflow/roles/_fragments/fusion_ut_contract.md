@@ -32,6 +32,19 @@ The UT must not pin the current kernel structure:
    phases, and check the cases against the served distribution (`WORKLOAD_SUMMARY` /
    `PROFILE_WORKLOAD_JSON` when given, else the baseline server log, and the region's phases / m_range):
    add every served shape with real weight that the cases lack, and weight each case by its served share.
+7. `candidate_bind` is what the e2e integrator replays on the live server, verbatim, so it binds the LIVE
+   seam: `meta.target_callable` and the rebind target are the callable the server actually calls, usually
+   a method such as `sglang.srt.models.<model>:<Layer>.forward` (the overlay rebinds a class attribute in
+   place: `"kind": "rebind", "target": "<module>:<Class>.<attr>"`). Never bind a stand-in or dispatch
+   module you wrote into the task (`kernel_src/`, `baseline_overlay/`), or any module the server never
+   imports: the region then runs only in the UT, the integrator finds no engagement and rejects it. The
+   packer refuses such a task. If the live call site has no Python seam at all, return editable:false with
+   notes "no_rebind_seam" instead of inventing one.
+8. The cases call the seam with the objects the live server passes it -- the real layer instance and the
+   real attention/forward-batch/backend-metadata objects, built by the live code or captured from it --
+   never with stand-ins that carry attributes the live objects lack. A fast path in a candidate reads its
+   state the way the live objects expose it; one that engages only on the UT's stand-ins never runs on the
+   server, however fast it is.
 
 Record `"fusion_contract": true` in meta.json.
 
@@ -101,6 +114,10 @@ communication, so its seam spans ranks. The task dir is the same; these parts ar
   write this call). Each must FAIL on the rank(s) it breaks.
 - **Hand-back**: `support.json` adds `required_gpu_count` (the same as the UT's); `init.py` prepares every rank
   (symmetric-memory / IPC registration, JIT of every width) before the KV cache is sized.
+- **Delivery**: a MegaKernel UT that passes goes in the manifest's `tasks`, with `gpu_group` (the
+  `GPU_GROUP` it ran on) in `run/requested_kernel.json`: KernelFusion gives its lane that group. Do NOT put
+  it in `deferred_tasks` because it needs several GPUs -- only a UT that did not pass belongs in
+  `failed_tasks` / `deferred_tasks`, with its concrete blocker.
 
 ## The hand-back the UT is accepted against
 

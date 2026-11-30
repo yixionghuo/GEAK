@@ -278,3 +278,33 @@ test('a validated L3 MegaKernel UT with its GPU group enters the multi-GPU fusio
     assert.match(queues.deferred_tasks.at(-1).reason, /multi-GPU lane/);
   }
 });
+
+// A passing L3 MegaKernel UT has a lane (its GPU group). An extractor that still files it under
+// deferred_tasks for needing several GPUs dropped the region before HeadKernel (DeepSeek-V4.1-Flash).
+test('a validated MegaKernel UT filed as deferred is packed into its multi-GPU lane', async t => {
+  const f = await delivered(t);
+  const later = f.manifest.deferred_tasks[0];
+  const mega = {short_name: 'leaf', task_dir: 'tasks/leaf', phase: 'extract', mega: true,
+    required_gpu_count: 2, gpu_group: '0,1', reason: 'needs 2 GPUs; head lanes lease one'};
+  await f.writeEval('manifest.json', {...f.manifest, tasks: [], deferred_tasks: [mega, later]});
+  const {prepared} = await f.pack();
+  assert.equal(prepared.kernel_candidates.length, 1);
+  assert.equal(prepared.kernel_candidates[0].required_gpu_count, 2);
+  assert.equal(prepared.kernel_candidates[0].gpu_group, '0,1');
+  assert.deepEqual(prepared.deferred_tasks, [later]);
+  const delivery = JSON.parse(await fs.readFile(path.join(f.evalDir, 'delivery.json'), 'utf8'));
+  assert.deepEqual(delivery.promoted_mega_tasks, ['leaf']);
+});
+
+test('a deferred MegaKernel row without a usable GPU group, or a non-mega row, stays deferred', async t => {
+  const f = await delivered(t);
+  const noGroup = {short_name: 'leaf', task_dir: 'tasks/leaf', mega: true, required_gpu_count: 2,
+    reason: 'needs 2 GPUs'};
+  const notMega = {short_name: 'leaf', task_dir: 'tasks/leaf', required_gpu_count: 2, reason: 'collective'};
+  for (const row of [noGroup, notMega]) {
+    await f.writeEval('manifest.json', {...f.manifest, tasks: [], deferred_tasks: [row]});
+    const {prepared} = await f.pack();
+    assert.equal(prepared.kernel_candidates.length + prepared.head_candidates.length, 0);
+    assert.deepEqual(prepared.deferred_tasks, [row]);
+  }
+});
