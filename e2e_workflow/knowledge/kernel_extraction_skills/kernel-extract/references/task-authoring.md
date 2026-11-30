@@ -203,10 +203,15 @@ The shared leg runner already performs this isolation.
    tolerance by a wide margin** — `oracle_power.py ... --tol T --control-rel-err
    <observed>`. A control that "passed" without its deviation ever being measured
    is not evidence of anything; see the zero-oracle case in step 0 below.
-   Preserve the mutation and logs, restore pristine source, then rerun final
+   Preserve the mutation and logs, restore the source to the bytes it held just
+   before the mutation (snapshot them first; never copy `baseline_ref/` over it:
+   inside an optimization lane the editable leaf holds the candidate, and the
+   timing below would then time the baseline against itself), then rerun final
    normal checks before recording completion.
 7. `h.measure_legs(task, meta)` measures interleaved baseline/candidate subprocess
-   legs with the same mode and shared timer. Use
+   legs with the same mode and shared timer. It times whatever the editable source
+   holds when it runs: run it before the negative controls or after restoring the
+   pre-mutation snapshot, and record the sha256 of the source it timed. Use
    `h.serving_weighted_speedup(per_case, meta)` for the observed-call aggregate.
    Print the aggregate as `GEAK_WEIGHTED_SPEEDUP=<value>` for downstream optimization;
    retain per-case timings and unweighted geomean as diagnostics.

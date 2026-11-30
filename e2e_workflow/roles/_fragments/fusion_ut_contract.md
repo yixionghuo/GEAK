@@ -45,6 +45,11 @@ The UT must not pin the current kernel structure:
    never with stand-ins that carry attributes the live objects lack. A fast path in a candidate reads its
    state the way the live objects expose it; one that engages only on the UT's stand-ins never runs on the
    server, however fast it is.
+9. A negative control restores `kernel_src/` to the bytes it held just before the control was applied
+   (snapshot them first), never the pristine copy under `baseline_ref/`: in a kernel lane `kernel_src/`
+   holds the CANDIDATE, and a restore to pristine makes the timing gate that follows time the baseline
+   against itself. Run the timing gate on the restored candidate (or before the controls), and record
+   the sha256 of `kernel_src/` that was timed in `run/ut_result.json`.
 
 Record `"fusion_contract": true` in meta.json.
 

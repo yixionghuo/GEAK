@@ -38,6 +38,7 @@ It exists to close two systematic "isolated win / e2e loss" holes that a naive p
       form (observed-vs-ceiling) available to any downstream e2e comparison; an observed delta far above
       the ceiling is box drift / measurement error, not the kernel.
 """
+import hashlib
 import json
 import math
 import os
@@ -1638,6 +1639,11 @@ def measure_legs(task_dir, meta, *, timeout=3600, max_reps=3, undecided=(0.95, 1
     task = os.path.abspath(task_dir)
     base, cand = build_candidate_overlay(task, meta)
     assert_legs_differ(task, base, cand, meta)
+    # The source the candidate leg runs, as it is NOW: a caller that restored a pristine copy before
+    # timing (a negative-control restore) would otherwise report baseline-vs-baseline as the candidate.
+    # Every row carries it so the timed code can be checked against the candidate under review.
+    with open(os.path.join(task, (meta.get("candidate_bind") or {})["file"]), "rb") as fh:
+        cand_sha = hashlib.sha256(fh.read()).hexdigest()
     lo, hi = undecided
     per_case = []
     for sig in _run_leg(task, base, "list", timeout=timeout)["sigs"]:
@@ -1665,7 +1671,7 @@ def measure_legs(task_dir, meta, *, timeout=3600, max_reps=3, undecided=(0.95, 1
         per_case.append({"sig": sig, "regime": row.get("regime", ""), "m": row.get("m"),
                          "baseline_ms": bm, "optimized_ms": om,
                          "speedup": (bm / om) if (bm and om) else None,
-                         "reps": len(bms),
+                         "reps": len(bms), "candidate_sha256": cand_sha,
                          "speedup_spread": ((max(pair_sp) - min(pair_sp)) / _median(pair_sp)
                                             if len(pair_sp) > 1 else 0.0)})
     return per_case
