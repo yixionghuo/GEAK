@@ -335,7 +335,11 @@ ok(lmm.budget !== 99 && lmm.gpu_ids === '0,1' && names(mm).includes('kf_c5'),
   'kf_mega_args passes only mega_* keys (no override of the lane\'s GPUs or budget); a delivered mega lane is banked');
 const mn = run('on_agentx_mega_megamode_nodeliver');
 ok(laneOf(mn, 'kf_c5').mode === 'mega' && !names(mn).includes('kf_c5') && names(mn).includes('kf_c2'),
-  'kf_mega_mode: a mega lane without a selected finalist (mega_deliverable false) is not banked, whatever its final_patch');
+  'kf_mega_mode: a mega lane without a selected finalist and no scored candidate is not banked, whatever its final_patch');
+const ms = run('on_agentx_mega_megamode_nodeliver_scored');
+ok(names(ms).includes('kf_c5') && promptOf(ms, 'handback kf_c5').includes('cand_a.diff') &&
+   !promptOf(ms, 'handback kf_c5').includes('cand_b.diff'),
+  'kf_mega_mode: without a finalist, the best SCORED candidate (not a faster runnable one) goes to the hand-back check and the A/B');
 ok(promptOf(mg, 'handback kf_c5').includes('"required_gpu_count":2') && names(mg).includes('kf_c5'),
   'Mega: the hand-back states the ranks, and the region is A/B\'d and banked like any other');
 ok(kfOf(mg).unprepared.some((u) => u.id === 'c6' && u.reason === 'mega_needs_4_gpus') &&

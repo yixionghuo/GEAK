@@ -228,8 +228,14 @@ const workflow = async (ref, wfArgs) => {
   return { eval_dir: `${EV}/kernels/_exp/${short}`, final_patch: `${EV}/kernels/_exp/${short}/final_patch.diff`,
     final_geomean: iso, final_weighted: iso, final_speedup: iso, validation_status: 'accepted', winner: { source: 'triton' },
     report_path: `${EV}/kernels/_exp/${short}/tech_lead_report.md`,
-    // A mode=mega lane reports whether it selected a finalist; *_nodeliver: it did not.
-    ...(wfArgs.mode === 'mega' ? { mode: 'mega', mega_deliverable: !scenario.includes('nodeliver') } : {}) };
+    // A mode=mega lane reports whether it selected a finalist; *_nodeliver: it did not, and its registry holds a
+    // scored candidate (*_nodeliver_scored) or none.
+    ...(wfArgs.mode === 'mega' ? { mode: 'mega', mega_deliverable: !scenario.includes('nodeliver'),
+      ...(scenario.includes('nodeliver') ? { final_speedup: 0, final_weighted: 0, final_geomean: 0,
+        mega_candidate_registry: scenario.includes('scored')
+          ? [{ id: 'cand_a', status: 'scored', absolute_score: 1.2, patch: `${EV}/kernels/_exp/${short}/cand_a.diff` },
+            { id: 'cand_b', status: 'runnable', absolute_score: 1.5, patch: `${EV}/kernels/_exp/${short}/cand_b.diff` }]
+          : [] } : {}) } : {}) };
 };
 const args = {
   workflow_dir: WF_DIR, kernel_workflow_dir: path.resolve(WF_DIR, '..', 'kernel_workflow'),

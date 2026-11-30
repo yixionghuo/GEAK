@@ -3474,8 +3474,21 @@ const KF_MEGA_ARGS = Object.fromEntries(Object.entries(A.kf_mega_args && typeof 
   ? A.kf_mega_args : {}).filter(([k]) => /^mega_/.test(k)));
 const kfMegaLaneArgs = (c, taskDir) => (KF_MEGA_MODE && taskDir && kfMegaN(kfRegionOf(c))
   ? { ...KF_MEGA_ARGS, mode: 'mega', region_ut: taskDir } : {});
-// mode=mega always returns a final_patch path; only a selected, validated finalist (mega_deliverable) is a result.
-const megaLaneShipped = (r) => !r || r.mode !== 'mega' || r.mega_deliverable === true;
+// mode=mega's result is its validated finalist (mega_deliverable). Without one, its best scored candidate that beat
+// the baseline is offered instead, marked provisional: the hand-back check and the e2e A/B decide whether it lands.
+// Its own final_patch (the unchanged baseline) is never taken.
+function megaLaneResult(r) {
+  if (!r || r.mode !== 'mega' || r.mega_deliverable === true) return r;
+  const best = (Array.isArray(r.mega_candidate_registry) ? r.mega_candidate_registry : [])
+    .filter((c) => ['scored', 'finalist'].includes(c.status) && Number(c.absolute_score) > 1.0 && c.patch)
+    .sort((a, b) => b.absolute_score - a.absolute_score)[0];
+  if (!best) return { ...r, final_patch: '' };
+  log(`  mode=mega selected no finalist; offering its best scored candidate ${best.id} ` +
+    `(${Number(best.absolute_score).toFixed(3)}x, not finalist-re-tested) to the hand-back check and the e2e A/B.`);
+  const x = Number(best.absolute_score);
+  return { ...r, final_patch: best.patch, final_speedup: x, final_weighted: x, final_geomean: x,
+    mega_provisional: best.id };
+}
 // mode=mega runs on its own modeled clock and re-tests its finalist at the end: fit that clock inside the window
 // the lane may run, so the e2e reserve never abandons the lane before its finalist is selected.
 const megaLaneFit = (a) => (a.mode !== 'mega' || !agentxGuardsOn() ? a : { ...a, mega_time_budget_s:
@@ -3980,10 +3993,11 @@ async function kfSlotCand(h, k, onWinner) {
   } catch (e) {
     return fail(`fused kernel lane failed (${String(e).slice(0, 300)})`);
   }
+  r = megaLaneResult(r);
   // The head's own basis: workload-weighted, as its other candidates are ranked.
   const iso = !r ? 0 : KERNEL_EXTRACT_ON ? (r.final_weighted ?? r.final_speedup ?? 0)
     : (r.final_weighted != null ? r.final_weighted : r.final_geomean);
-  if (!(iso > 1.0) || !r.final_patch || !megaLaneShipped(r)) return fail(`no isolated speedup (${r ? r.reason || r.validation_status : 'lane not run'})`);
+  if (!(iso > 1.0) || !r.final_patch) return fail(`no isolated speedup (${r ? r.reason || r.validation_status : 'lane not run'})`);
   const hbWhy = await kfHandbackGate(c, x.task_dir, { ...r, final_weighted: iso }, 'HeadKernel');
   if (hbWhy) return fail(`hand-back rejected (${hbWhy.slice(0, 300)})`);
   log(`  ${tag}: fused kernel ${iso.toFixed(2)}x weighted; it joins ${h.short_name}'s candidates.`);
@@ -6455,7 +6469,7 @@ while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET &&
     // RECURSIVE kernel layer on the IMMUTABLE task dir (one allowed nesting level via workflow()).
     let kl;
     try {
-      const r = await reserveBoundedWorkflow({ scriptPath: KERNEL_WF_SCRIPT }, {
+      let r = await reserveBoundedWorkflow({ scriptPath: KERNEL_WF_SCRIPT }, {
         kernel_path: ext.task_dir, workflow_dir: KERNEL_WF_DIR,
         use_expert_skills: USE_EXPERT_SKILLS ? 'true' : 'false', expert_skills_dir: EXPERT_SKILLS_DIR,
         ...KB_ARGS,
@@ -6468,7 +6482,8 @@ while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET &&
       if (r == null && IS_AGENTX) {
         return { c, skip: true, paused: true, reason: 'kernel lane not run to completion before the final reserve' };
       }
-      kl = { ran: true, kernel_eval_dir: r.eval_dir, final_patch: megaLaneShipped(r) ? r.final_patch : '',
+      r = megaLaneResult(r);
+      kl = { ran: true, kernel_eval_dir: r.eval_dir, final_patch: r.final_patch,
         final_geomean: r.final_geomean,
         isolated_speedup: KERNEL_EXTRACT_ON ? (r.final_weighted ?? r.final_speedup ?? 0) : r.final_geomean,
         validation_status: r.validation_status,
