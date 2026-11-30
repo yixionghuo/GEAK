@@ -338,6 +338,7 @@ ok(laneOf(mn, 'kf_c5').mode === 'mega' && !names(mn).includes('kf_c5') && names(
   'kf_mega_mode: a mega lane without a selected finalist and no scored candidate is not banked, whatever its final_patch');
 const ms = run('on_agentx_mega_megamode_nodeliver_scored');
 ok(names(ms).includes('kf_c5') && promptOf(ms, 'handback kf_c5').includes('cand_a.diff') &&
+   JSON.stringify(ms.result).includes('"mega_provisional":"cand_a"') &&
    !promptOf(ms, 'handback kf_c5').includes('cand_b.diff'),
   'kf_mega_mode: without a finalist, the best SCORED candidate (not a faster runnable one) goes to the hand-back check and the A/B');
 ok(promptOf(mg, 'handback kf_c5').includes('"required_gpu_count":2') && names(mg).includes('kf_c5'),

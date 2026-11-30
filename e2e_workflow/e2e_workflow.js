@@ -3475,12 +3475,13 @@ const KF_MEGA_ARGS = Object.fromEntries(Object.entries(A.kf_mega_args && typeof 
 const kfMegaLaneArgs = (c, taskDir) => (KF_MEGA_MODE && taskDir && kfMegaN(kfRegionOf(c))
   ? { ...KF_MEGA_ARGS, mode: 'mega', region_ut: taskDir } : {});
 // mode=mega's result is its validated finalist (mega_deliverable). Without one, its best scored candidate that beat
-// the baseline is offered instead, marked provisional: the hand-back check and the e2e A/B decide whether it lands.
+// the baseline by more than the e2e A/B noise (3%) is offered instead, marked provisional (mega_provisional, kept in
+// the slot candidate, the ledger and the report): the hand-back check and the e2e A/B decide whether it lands.
 // Its own final_patch (the unchanged baseline) is never taken.
 function megaLaneResult(r) {
   if (!r || r.mode !== 'mega' || r.mega_deliverable === true) return r;
   const best = (Array.isArray(r.mega_candidate_registry) ? r.mega_candidate_registry : [])
-    .filter((c) => ['scored', 'finalist'].includes(c.status) && Number(c.absolute_score) > 1.0 && c.patch)
+    .filter((c) => ['scored', 'finalist'].includes(c.status) && Number(c.absolute_score) > 1.03 && c.patch)
     .sort((a, b) => b.absolute_score - a.absolute_score)[0];
   if (!best) return { ...r, final_patch: '' };
   log(`  mode=mega selected no finalist; offering its best scored candidate ${best.id} ` +
@@ -3490,9 +3491,10 @@ function megaLaneResult(r) {
     mega_provisional: best.id };
 }
 // mode=mega runs on its own modeled clock and re-tests its finalist at the end: fit that clock inside the window
-// the lane may run, so the e2e reserve never abandons the lane before its finalist is selected.
-const megaLaneFit = (a) => (a.mode !== 'mega' || !agentxGuardsOn() ? a : { ...a, mega_time_budget_s:
-  Math.max(1800, Math.min(Number(a.mega_time_budget_s) || Infinity, Math.floor(searchWindowMs() / 1000) - 600)) });
+// the lane may run, leaving room for the e2e A/B that follows, so the reserve never abandons the lane before its
+// finalist is selected and its result can still be A/B'd before Finalize.
+const megaLaneFit = (a) => (a.mode !== 'mega' || !agentxGuardsOn() ? a : { ...a, mega_time_budget_s: Math.max(1800,
+  Math.min(Number(a.mega_time_budget_s) || Infinity, Math.floor((searchWindowMs() - agentxAbMs(2)) / 1000) - 600)) });
 
 const KF_CANDIDATE_SCHEMA = obj({
   id: { type: 'string' },
@@ -4003,6 +4005,7 @@ async function kfSlotCand(h, k, onWinner) {
   log(`  ${tag}: fused kernel ${iso.toFixed(2)}x weighted; it joins ${h.short_name}'s candidates.`);
   // kind 'authored' keeps the head's corrective re-author; winner_kind 'patch' banks it as the Milestone loop does.
   return [{ kind: 'authored', source: c.short_name, winner_kind: 'patch', language: c.candidate_backends[0],
+    ...(r.mega_provisional ? { mega_provisional: r.mega_provisional } : {}),
     final_patch: r.final_patch, kernel_eval_dir: r.eval_dir, isolated: iso, kf: c, kfx: x }];
 }
 // A region built on top of its head's banked single-kernel winner: the lane carries the winner's ... (notes N152)
@@ -6487,6 +6490,7 @@ while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET &&
         final_geomean: r.final_geomean,
         isolated_speedup: KERNEL_EXTRACT_ON ? (r.final_weighted ?? r.final_speedup ?? 0) : r.final_geomean,
         validation_status: r.validation_status,
+        ...(r.mega_provisional ? { mega_provisional: r.mega_provisional } : {}),
         note: (r.winner && r.winner.source) || '' };
     } catch (e) {
       kl = { ran: false, final_patch: '', final_geomean: 0, isolated_speedup: 0, validation_status: 'error', note: String(e) };
@@ -6541,7 +6545,8 @@ while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET &&
       bankAccepted(acceptedKernels, { short_name: c.short_name, backend: kl.note || '', kind: 'patch', ...e2eFrom(integ), isolated: kl.isolated_speedup }, krOf(mileIntegrateInputs));
       milestoneImproved = true;
       log(`  ${c.short_name}: ACCEPTED. e2e now ${curTput} tok/s (+${integ.e2e_delta_pct}%).`);
-      history.ledger.push({ direction: c.short_name, isolated_speedup: kl.isolated_speedup, e2e_delta_pct: integ.e2e_delta_pct, verdict: 'confirmed', lesson: integ.reason || '' });
+      history.ledger.push({ direction: c.short_name, isolated_speedup: kl.isolated_speedup, e2e_delta_pct: integ.e2e_delta_pct, verdict: 'confirmed', lesson: integ.reason || '',
+        ...(kl.mega_provisional ? { mega_provisional: kl.mega_provisional } : {}) });
     } else {
       // As in the head track: a fixable reject or warmup crash earns a corrective re-author (not charged to ... (notes N201)
       const reason = gateRejectReason(integ, c.pct_gpu_time, kl.isolated_speedup);
