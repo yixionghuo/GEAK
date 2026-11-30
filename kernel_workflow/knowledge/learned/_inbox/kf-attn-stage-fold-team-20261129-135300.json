@@ -1,0 +1,61 @@
+{
+  "run_id": "kf_attn_stage_fold_team_20261129_135300",
+  "date": "2026-11-29",
+  "kernel_names": [
+    "kf_attn_stage_fold"
+  ],
+  "validation_status": "accepted",
+  "box_quiet": true,
+  "held_out": false,
+  "citations": [],
+  "cards": [
+    {
+      "name": "fold-the-qk-norm-rope-kv-scatter-prologue-into-one-pass-attention-decode-gfx950-decode",
+      "description": "Fold qk-norm + neox RoPE + reshape-and-cache into one inlined prologue pass on paged fp8-KV decode attention; in-place rotated-q stacks on top, ~1.09x",
+      "keywords": [
+        "attention-decode",
+        "paged-kv",
+        "fp8-kv",
+        "kernel-fusion",
+        "dispatch-collapse",
+        "prologue",
+        "decode",
+        "harness-artifact",
+        "measurement-discipline",
+        "gfx950",
+        "triton"
+      ],
+      "kernels": [
+        "unified_attention",
+        "reshape_and_cache_flash",
+        "rotary_embedding_kernel"
+      ],
+      "platforms": [
+        "gfx950"
+      ],
+      "kernel_class": "attention_decode",
+      "regime": "decode",
+      "key": "Fused qk-norm + neox RoPE + reshape-and-cache prologue for paged fp8-KV decode attention on gfx950/CDNA4, overhead/HBM-round-trip bound, M=8 decode-verify-weighted (MuseSpark/MXFP4 serving seam)",
+      "layer": "learned",
+      "type": "lever",
+      "cost": "L3",
+      "lifecycle": "active",
+      "confidence": "★★",
+      "attempts": 1,
+      "confirms_cited": 0,
+      "confirms_blind": 0,
+      "losses": 0,
+      "verified_on": "2026-11-29",
+      "effect": "~1.086x (director-verified geomean, accepted) on the paged fp8-KV decode mix; standalone measure_legs read ~1.19x weighted, carried by the M=8 decode-verify buckets (~99% weight: swa_verify ~1.19x, full_verify ~1.22x); M=256 EXTEND (<1% weight) routed to stock, flat. UT-inflated upper bound; isolated e2e ceiling ~0.8%.",
+      "roofline": "overhead-bound: flat decode latency across a 32x problem-size spread (M=8 ~= M=256) = fixed per-call launch + HBM-round-trip cost; before: 3-launch prologue re-reading/writing q,k plus a separate fp8 KV scatter; after: one fused pass, 2 fewer launches + 2 fewer q/k HBM round-trips, no bf16 intermediate; the surviving lever under graph replay is round-trips, not launch count.",
+      "title": "Fold the qk-norm / RoPE / KV-scatter prologue into one pass, then write rotated-q in-place",
+      "lever": "On a paged fp8-KV decode-attention fusion seam whose prologue is 3 separate launches (qk-RMSNorm, neox RoPE, reshape-and-cache), the lever is a single inlined fused pass: load q,k once, do RMSNorm + neox RoPE on-chip, write the rotated q and scatter k,v straight into the fp8 e4m3 paged KV cache - removing 2 launches + 2 q/k HBM round-trips per decode step. Seed from a fused qk-norm-rope-cache-quant primitive.",
+      "apply": "Rebind only the seam. The vendor fused primitive is not importable here, so inline the fused kernel; route the rare wide EXTEND (M=256) case to the stock chain. Stack two orthogonal memory moves: (a) write the normed/scaled/rotated q in-place over the input q rows via q.stride(0) and hand the strided split-view zero-copy to the attention core, dropping the last bf16 intermediate + its per-step alloc; (b) wrap the fused dispatch in a prep-once, graph-capture-safe host layer with the stock 5-launch chain as a guarded fallback.",
+      "stack": "total ~1.086x (director-verified geomean, accepted) / ~1.19x weighted standalone measure_legs = 3 composable directions in one seam overlay, incremental in landing order:\n  1. prologue fold (algorithm, r1_d0) - ~1.16x weighted standalone on the M=8 verify buckets (swa_verify ~1.17x, full_verify ~1.15x); the bulk of the win, removes 2 launches + 2 q/k HBM round-trips.\n  2. prep-once graph-safe host layer (r1_d1) - standalone contribution never isolated (seam-only host reorg, measurement_valid=False); intrinsic ceiling ~0.8%, below small-M noise; shipped as a correct merge component + guarded fallback.\n  3. in-place rotated-q + direct fp8 KV scatter (memory, r2_d0) - +3.2% weighted on top of (1), 3/3 pairwise, and lower variance (removed the per-step alloc).\n  note: attribution is incremental, not independent; the harness artifact mis-scored all 3 as regressions, so magnitudes are standalone measure_legs / director re-measure, not the frozen-baseline isolated A/B.",
+      "verify": "~99% of served weight is the M=8 decode-verify buckets; the M=256 EXTEND buckets are <1% and stay flat, so a change that does not help M=8 cannot move the weighted number. Confirm oracle parity (worst-element max_rel under tol), negative-control, restored-source and determinism gates, then re-measure standalone on the candidate overlay or at e2e - never by the UT printed weighted speedup.",
+      "pitfall": "UT printed weighted speedup reads ~1.0 and labels every direction a regression (~0.90-0.96) -> the UT restores the pristine seam (seam.orig -> seam.py) in a finally block BEFORE the timing gate, so it times restored-original-vs-baseline noise, not the candidate (confirmed by sha256, 3x) -> score only by standalone measure_legs on the candidate overlay (built at the binding gate, pre-restore) or at e2e.\nA pure host/dispatch reorg reads measurement_valid=False -> same restore-before-timing path, and its ~0.8% ceiling is under the ~7-14% small-M decode noise -> merge it with the algorithm fold and score the stack rather than grading the host layer alone by the UT.",
+      "caution": "Also verify at e2e under the server decode HIP-graph: UT eager launch inflates the launch term, so the UT weighted is an upper bound; the removed HBM round-trips + allocations are the levers that survive graph replay, not raw launch count. The region is ~24.5% of device time (the unified-attention core is kept intact), so the isolated e2e ceiling is modest (~0.8%, upper ~2%).",
+      "source": "run kf_attn_stage_fold_team_20261129_135300, 2026-11-29, 2 rounds + report (standalone measure_legs, measurement_valid=True; UT timing gate nulled by seam restore)"
+    }
+  ]
+}

@@ -1,0 +1,60 @@
+{
+  "run_id": "dense_fp8_gemm_team_20261128_015110",
+  "date": "2026-11-28",
+  "kernel_names": [
+    "_gemm_a8w8_blockscale_kernel"
+  ],
+  "validation_status": "accepted",
+  "box_quiet": true,
+  "held_out": false,
+  "citations": [],
+  "cards": [
+    {
+      "name": "swap-the-split-k-atomic-reduce-for-a-write-once-deterministic-quantized-gemm-gfx950-decode",
+      "description": "Tiny-M decode split-K block-scale fp8 GEMM, gfx950: swap the atomic cross-split reduce for a write-once deterministic one + scale-fold, 2.53x graph-replay-gated",
+      "keywords": [
+        "quantized-gemm",
+        "fp8",
+        "block-scale",
+        "split-k",
+        "graph-replay",
+        "decode",
+        "atomics",
+        "reduction-order",
+        "skinny-m",
+        "stacking",
+        "gfx950"
+      ],
+      "kernels": [
+        "_gemm_a8w8_blockscale_kernel",
+        "_ws_splitk_reduce_kernel"
+      ],
+      "platforms": [
+        "gfx950"
+      ],
+      "kernel_class": "quantized_gemm",
+      "regime": "decode",
+      "key": "tiny-M (M=32) decode split-K block-scale fp8 a8w8 GEMM on gfx950/CDNA4, overhead-bound under graph-replay timing, where the cross-split reduce mechanism (not config or the GEMM body) is the residual lever",
+      "layer": "learned",
+      "type": "lever",
+      "cost": "L2",
+      "lifecycle": "active",
+      "confidence": "★★",
+      "attempts": 1,
+      "confirms_cited": 0,
+      "confirms_blind": 0,
+      "losses": 0,
+      "verified_on": "2026-11-28",
+      "effect": "2.526x on the M=32 decode graph-replay gate case (WINNER, director-verified vs frozen baseline), up from the 2.47x split-K seed; the contention-free reduce beats the retained atomic lane ~1.5% head-to-head, a margin visible only under graph replay (eager reads both paths identical). Prefill frozen (1.17-1.28x eager, secondary).",
+      "roofline": "overhead/latency-bound, 2-dispatch; before: split-K reduce pinned by the 4-way fp32 atomic-add contention under graph replay; after: contention-free write-once reduce, limiter is the irreducible 2-node GEMM+reduce pipeline plus short-K single-wave MFMA latency; sits near its floor.",
+      "title": "Swap the split-K atomic reduce for a write-once deterministic one, graded under graph replay",
+      "lever": "On an overhead-bound tiny-M (M=32) decode split-K block-scale fp8 GEMM the cross-split reduce - not the GEMM body or config - is the residual: replace the NUM_KSPLIT-way per-element fp32 atomic-add with non-atomic write-once (NUM_KSPLIT,M,N) fp32 partials + one deterministic grid-filled reduce epilogue (BLOCK=128 -> 320 CTAs, ~125% of CU), then fold b_scale into a_scale once to shorten the serial accumulate chain.",
+      "apply": "Wrapper-level reduce rewrite (env-gated) orthogonal to the body-level (d*sa)*sb -> d*(sa*sb) scale-fold (constexpr-gated GROUP_N>=BLOCK_SIZE_N, false for prefill so prefill stays frozen); shape/dtype-keyed workspace (NUM_KSPLIT,M,N,device), host-sync-free, graph-capturable.",
+      "stack": "total 2.526x on the M=32 decode graph-replay gate (director-verified vs frozen baseline) = three directions compounded, incremental in landing order:\n  1. NUM_KSPLIT=4 split-K + finest-legal 16x16 tiling + matrix_instr_nonkdim=16, num_warps=1 - round 1 integrated, verified 2.470x - the grid-fill substrate (its fp32-atomic-accumulator seed alone scored 2.193x and does NOT beat the 2-kernel workspace split-K; it only enables the 16x16 fill).\n  2. contention-free write-once deterministic reduce epilogue - round 3, verified 2.485x (~1.5% over the retained atomic lane) - the decisive mechanism change.\n  3. b_scale->a_scale dequant fold - round 3, verified stacked 2.524x (~+2% on top of (2)); standalone ~1.0x on decode, compounds only after the reduce is cheapened.\n  note: attribution is incremental in landing order, not independent.",
+      "verify": "Frozen-baseline isolated A/B under graph capture-replay (not eager) + oracle parity; confirm the non-atomic path engaged (deterministic fixed-order fp32 sum, rel ~1e-5), that it beats the retained atomic lane head-to-head, and that prefill is unchanged.",
+      "pitfall": "Contention-free reduce read as only ~+0.8% and 'did not advance' under the eager harness -> eager launch overhead masks the atomic lane's 4-way fp32 contention -> re-grade under CUDA/HIP graph capture-replay, where it surfaces as ~1.5% over atomic and clears the gate.\nScale-fold looked like a no-op (~1.0x) standalone on decode -> M=32 decode is not inner-loop-compute-bound, the serial scale chain is not the limiter until the reduce is cheap -> measure it STACKED on the reduce fix (+~2%), not alone.\nbf16 cross-split accumulation failed the 1e-3 identity oracle -> low-precision partials lose bits -> keep a deterministic fixed-order fp32 sum (rel ~1e-5 PASS) and key the workspace by (NUM_KSPLIT,M,N,device), not data_ptr/id, so it stays graph-capturable and passes the adversarial buffer-reuse guard.\nReduce-epilogue over-fill (640/1280 CTAs) regressed toward the atomic number -> the light reduce epilogue saturates near 1-1.5x CU fill, unlike the GEMM body (wants ~250%) -> hold BLOCK=128 -> 320 CTAs (~125%).",
+      "caution": "Also verify the timing harness is graph-replay, not eager, before grading this reduce; and that a single-dispatch intra-CTA batched-dot alternative even compiles on your toolchain - Triton-3.8/gfx950 refused to pipeline it (num_stages>1 LLVM unrealized_conversion_cast, forced stages=1, -19%), so the 2-kernel workspace split-K was the shipped path (unblock only with hand-double-buffered K-slices).",
+      "source": "run dense_fp8_gemm team_dense_fp8_gemm_20261128_015110, 2026-11-28, rounds 1-3 (R3 integrated = winner; R2 eager-proxy gap closed under graph replay in R3)"
+    }
+  ]
+}

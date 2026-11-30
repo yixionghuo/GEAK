@@ -1,0 +1,58 @@
+{
+  "run_id": "dense_fp8_gemm_team_20261127_223342",
+  "date": "2026-11-28",
+  "kernel_names": [
+    "_gemm_a8w8_blockscale_kernel"
+  ],
+  "validation_status": "accepted",
+  "box_quiet": true,
+  "held_out": false,
+  "citations": [],
+  "cards": [
+    {
+      "name": "host-config-selection-is-the-first-lever-on-a-stock-block-sca-quantized-gemm-gfx950-both",
+      "description": "Block-scale fp8 a8w8 GEMM, gfx950: per-(M,N,K) host config override (nonkdim 16->32, BLOCK_SIZE_N grid-fill, decode split-K=4) is the first lever, ~1.49x",
+      "keywords": [
+        "quantized-gemm",
+        "fp8",
+        "block-scale",
+        "mfma-nonkdim",
+        "launch-config",
+        "config-sweep",
+        "split-k",
+        "grid-fill",
+        "size-gating",
+        "gfx950"
+      ],
+      "kernels": [
+        "_gemm_a8w8_blockscale_kernel"
+      ],
+      "platforms": [
+        "gfx950"
+      ],
+      "kernel_class": "quantized_gemm",
+      "regime": "both",
+      "key": "block-scale fp8 (a8w8, e4m3) dense GEMM on gfx950/CDNA4 shipped with a stock default config, where per-(M,N,K) host-side config selection is the first lever before any body rewrite",
+      "layer": "learned",
+      "type": "lever",
+      "cost": "L2",
+      "lifecycle": "active",
+      "confidence": "★★",
+      "attempts": 1,
+      "confirms_cited": 0,
+      "confirms_blind": 0,
+      "losses": 0,
+      "verified_on": "2026-11-28",
+      "effect": "~1.49x geomean (WINNER, director-verified); served-weighted ~1.21x. Per-case: prefill q_down 1.18x, kv_down 1.36x, o_proj 1.18x; decode M=32 2.68x. Two shape-disjoint config directions stacked, body frozen; round 2's finer sweep added only +0.2% weighted (within noise) so config space saturated.",
+      "roofline": "compute-bound (MFMA duty cycle) before and after; config selection fills the 256-CU grid and drives 32x32 MFMA packing but does not move the bound class - o_proj_pre stays ~27% of the arch fp8 roof. The residual headroom is a native scaled-MFMA body problem, not config.",
+      "title": "Host config-selection is the first lever on a stock block-scale fp8 GEMM",
+      "lever": "On a block-scale fp8 a8w8 GEMM shipped with a stock default config, treat per-(M,N,K) host-side config selection as the first lever before any body rewrite: override matrix_instr_nonkdim 16->32 (default 16 under-drives the CDNA4 MFMA ~20%), halve BLOCK_SIZE_N on skinny-N shapes to fill the 256-CU grid, and on the tiny-M decode shape take the kernel's split-K path (NUM_KSPLIT=4) with re-tuned num_warps/num_stages.",
+      "apply": "A (M,N,K)-keyed override dict applied AFTER default config selection in the wrapper; constexpr/host-side only, body frozen, cudagraph-replay safe (no host sync). Hold BLOCK_SIZE_K=128 so GROUP_K==BLOCK_SIZE_K; decode split-K reuses the existing split-K entry + GPU-side fused reduce.",
+      "stack": "total ~1.49x geomean (WINNER, director-verified) / served-weighted ~1.21x = two shape-disjoint config directions, near-independent not incremental: 1. prefill per-(M,N,K) config override - round 1 verified geomean 1.17x (per-case 1.18-1.36x), ~94% of served weight, the bulk of the win. 2. decode M=32 split-K grid-fill NUM_KSPLIT=4 - round 1 verified geomean 1.30x (2.68x on the decode case), ~6% of weight but the live decode-ITL axis. note: gated to disjoint shapes (prefill (M,N,K) keys vs decode M=32), so they compose by case-gating rather than stacking on one tensor.",
+      "verify": "Confirm the override dict actually reached the launch (dump the selected config / nonkdim per shape; a silently-missed key reads as an unchanged incumbent), then frozen-baseline isolated A/B + oracle parity per shape, and gate each override by (M,N,K) so a prefill key never fires on the decode path.",
+      "pitfall": "nw8 on prefill regressed -10% (expected more warps to feed the MFMA) -> gfx950 MFMA prefill wants nw4; extra warps spill and break the compiler pipeline -> keep nw4. Raising waves_per_eu spilled 3-60x VGPR -> hard occupancy wall on these shapes -> leave it at the config-selected value. Split-K depth 4 looked dead per a stale prior -> that held only at stale num_warps/num_stages -> re-tune both for the shorter per-CTA K loop and NUM_KSPLIT=4 wins 2.68x on M=32.",
+      "caution": "Also verify whether config selection has saturated before funding a second sweep: here round 2's finer per-shape sweep plus GROUP_SIZE_M 8->4 added only ~0.2% weighted (within noise), and the remaining o_proj_pre headroom was a native scaled-MFMA body rewrite, orthogonal to config.",
+      "source": "run dense_fp8_gemm team_dense_fp8_gemm_20261127_223342, 2026-11-28, rounds 1-2 (R1 integrated stack = final winner; R2 plateau)"
+    }
+  ]
+}
