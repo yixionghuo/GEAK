@@ -84,8 +84,12 @@ candidate:
   gain_basis (one line: nodes removed, intermediate bytes, t_floor, edge classes D0-D4 and rewrites, covered share),
   mega (true for an L3 MegaKernel, else false),
   required_gpu_count (ranks one run takes: the seam group's TP or EP size for a MegaKernel, else 1),
-  comm (collectives inside the region: "all_reduce", "dispatch", "combine", ...; [] when none).
+  comm (collectives inside the region: "all_reduce", "dispatch", "combine", ...; [] when none),
+  mono (L4 only, and only when MONO_HANDOFF is in your inputs: the object its "Fusion analyst" section defines).
 ```
+With `MONO_HANDOFF` in your inputs (a file), read its "Fusion analyst" section: the run is at low concurrency and an
+L4 whole-layer candidate may be handed to the MonoKernel side, so rank L4 with its `mono` object.
+
 Per hotspot, compare single-kernel, L1, L2, L3 stage fusion and L3 MegaKernel (and rank L4) on the same weights
 and set the route; a MegaKernel is recommendable like any L3 region. The workflow drops recommended ids whose level
 is not in `IMPLEMENTABLE_LEVELS` and marks a MegaKernel needing more GPUs than the run has as unprepared

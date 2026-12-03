@@ -20,22 +20,15 @@ export const meta = {
   ],
 };
 
-// RUNTIME SANDBOX CONTRACT -- read before adding any Node API to this file.
-// The script runs on two runtimes with different globals:
-//                                             process   require   import()
-//   Claude Code's native Workflow tool          no        no      REFUSED AT LAUNCH
-//   interface/runtime/engine/run_workflow.mjs   yes       no      yes
-// The native sandbox has only the JS built-ins plus agent/parallel/pipeline/phase/log/workflow/
-// args/budget/console/setTimeout: no filesystem, no child_process, and one `import(` in code
-// rejects the whole script at launch. So: no `import(` and no load-bearing `require(`; file work
-// goes in a scripts/ CLI that an agent runs. test_llm_ledger.py enforces the `import(` rule.
+// RUNTIME SANDBOX: the native Workflow tool has no process/require/fs and REFUSES a script with `import(`
+// at launch (run_workflow.mjs has process). Globals: JS built-ins + agent/parallel/pipeline/phase/log/
+// workflow/args/budget/console/setTimeout. File work goes in a scripts/ CLI an agent runs (test_llm_ledger.py).
 
 // Args + defaults. A JS workflow can't read its own path, so workflow_dir is passed in.
 let _rawArgs = args;
 let _parseErr = '';
-// The driver agent may pass `args` as a complete JSON string with stray trailing characters
-// (e.g. an extra '}'). Parse tolerantly: retry while trimming the tail, bounded so a truly
-// malformed payload still fails loudly.
+// `args` may arrive as a JSON string with stray trailing characters: parse tolerantly (bounded tail
+// trimming), so a truly malformed payload still fails loudly.
 if (typeof _rawArgs === 'string') {
   let _s = _rawArgs.trim();
   for (let _i = 0; _i < 8 && _s.length > 1; _i++) {
@@ -49,9 +42,8 @@ const A = _rawArgs || {};
 const LLM_STATS = String(A.llm_stats != null ? A.llm_stats : 'true').trim().toLowerCase() !== 'false';
 const LLM_TL = { schema: 'geak.agent_timeline/1', workflow: 'e2e_workflow', events: [], nested: [] };
 const TL_ROLE_RE = /You are the ([A-Za-z0-9_.\-]+)\.\s*PHASE=([A-Za-z0-9_.\-]+)\./;
-// Called at dispatch (before the await): events stay in dispatch order, which the ledger's
-// positional join relies on, and hung or throwing attempts are still recorded. Returns the event
-// (null when off); the caller sets `ok` once the attempt resolves.
+// Called at dispatch (before the await) so events keep dispatch order (the ledger's positional join)
+// and hung attempts are recorded. Returns the event (null when off); the caller sets `ok`.
 function tlAgent(prompt, o, attempt) {
   if (!LLM_STATS) return null;
   // Identity comes from the prompt's `You are the <role>. PHASE=<sub_phase>.` line (also in the
@@ -222,10 +214,8 @@ const laneArgs = (wfArgs) => {
 // EXP_ROOT = where timestamped run dirs go. Default: sibling "exp/" next to this workflow dir.
 const EXP_ROOT = String(A.exp_root || (WORKFLOW_DIR.replace(/\/[^/]*$/, '') + '/exp')).replace(/\/+$/, '');
 
-// ---- Live execution tracker (read-only observer; see interface/geak_trace_collector.py) ----
-// Started as soon as the run has a durable identity, so the timeline covers the first agent.
-// Detached and non-fatal (a failed start is logged and ignored); it never influences the run.
-// GEAK_LIVE_TRACE=0 disables it.
+// ---- Live execution tracker (read-only, non-fatal; interface/geak_trace_collector.py) ----
+// Started once the run has a durable identity. GEAK_LIVE_TRACE=0 disables it.
 startLiveTracker(EXP_ROOT, WORKFLOW_DIR);
 function startLiveTracker(expRoot, wfDir) {
   try {
@@ -256,10 +246,9 @@ function startLiveTracker(expRoot, wfDir) {
   }
 }
 
-// ---- Profile-analysis skill (OPTIONAL, pluggable; see knowledge/analysis_skills/INDEX.md) ----
-// The Profiler may run ONE analysis skill on parse_profile.py's Top-N to add a headroom estimate
-// (default `roofline`: % of hardware ceiling -> attainable e2e gain), so budget goes to headroom, not
-// just size. Advisory only: never prunes or overrides pct_gpu_time. `none`/`false` disables it.
+// ---- Profile-analysis skill (OPTIONAL; knowledge/analysis_skills/INDEX.md) ----
+// One skill on the Top-N adds a headroom estimate (default `roofline`). Advisory: never prunes or
+// overrides pct_gpu_time. `none`/`false` disables it.
 const ANALYSIS_SKILL = String(A.analysis_skill != null ? A.analysis_skill : 'roofline').trim();
 const ANALYSIS_SKILL_ON = !!ANALYSIS_SKILL && ANALYSIS_SKILL !== 'none' && ANALYSIS_SKILL !== 'false';
 const ANALYSIS_SKILL_INPUTS = ANALYSIS_SKILL_ON ? {
@@ -268,10 +257,8 @@ const ANALYSIS_SKILL_INPUTS = ANALYSIS_SKILL_ON ? {
 } : { ANALYSIS_SKILL: '', ANALYSIS_SKILL_DIR: '' };
 if (ANALYSIS_SKILL_ON) log(`Profile-analysis skill: ${ANALYSIS_SKILL} (advisory; annotates + reorders, never prunes).`);
 
-// ---- Upstream TraceLens / kernel-agent prior (OPTIONAL; forwarded by run_e2e.py as args.tracelens) ----
-// Only non-null paths are sent. With analysis_md the Profiler builds the Top-N from TraceLens instead
-// of its own trace (plus a parse_profile pass on trace_file if present); the Architect uses
-// kernel_candidates as a routing prior. Absent => every TRACELENS_* input is ''.
+// ---- Upstream TraceLens prior (OPTIONAL; run_e2e.py args.tracelens, non-null paths only) ----
+// analysis_md: the Profiler builds the Top-N from it; kernel_candidates: an Architect routing prior.
 const TL = (A.tracelens && typeof A.tracelens === 'object') ? A.tracelens : {};
 const TRACELENS_INPUTS = {
   TRACELENS_ANALYSIS_MD: String(TL.analysis_md || ''),
@@ -331,9 +318,8 @@ if (MODEL_PATH && E2E_FAMILY.vllmOnly && BACKEND !== 'vllm') {
 }
 const GPU_IDS = String(A.gpu_ids != null ? A.gpu_ids : '0');
 const GPU_LIST = GPU_IDS.split(',').map(s => s.trim()).filter(Boolean);
-// Serving TP + GPU set, used for EVERY e2e serving launch (baseline, sweep, integrate, validate,
-// profile) and kept fixed so deltas stay comparable. Distinct from GPU_LIST, the pool for isolated
-// benchmarks and kernel lanes. Default TP=1; SERVING_GPU defaults to the first TP ids of GPU_LIST.
+// Serving TP + GPU set for EVERY e2e serving launch, fixed so deltas compare. GPU_LIST is the
+// isolated-bench / lane pool. SERVING_GPU defaults to the first TP ids of GPU_LIST.
 const SERVING_TP = parseInt(A.tp != null ? A.tp : (A.serving_tp != null ? A.serving_tp : 1), 10);
 // MULTI-NODE (opt-in): docs/multi_node.md.
 const MN_ARG = A.multinode || (A.state && A.state.multinode) || null;
@@ -370,14 +356,11 @@ function resolveServingEp() {
 }
 const SERVING_EP = resolveServingEp();
 // ---- WALL-CLOCK BUDGET (opt-in) ----
-// time_budget_s is the orchestrator's hard kill budget (run_e2e.py GEAK_E2E_TIMEOUT_S), so GEAK can
-// pace itself and finish Finalize/Report/Validate before the SIGKILL. Interpreted only here; absent
-// => TIME_BUDGET_MS is null and every budget branch short-circuits.
+// time_budget_s = run_e2e.py's hard kill budget, so Finalize/Report/Validate finish first. Absent =>
+// TIME_BUDGET_MS is null and every budget branch short-circuits.
 const TIME_BUDGET_MS = A.time_budget_s != null ? parseInt(A.time_budget_s, 10) * 1000 : null;
-// ---- ELAPSED CLOCK ----
-// Date.now() is unavailable (breaks resume), so elapsed time comes from timers armed all at once at
-// absolute offsets: a self-rearming chain compounds scheduler lateness and drifts behind real time.
-// No time_budget_s => remainingMs() is Infinity.
+// ---- ELAPSED CLOCK: timers armed at absolute offsets (Date.now() breaks resume; a rearming chain
+// drifts). No time_budget_s => remainingMs() is Infinity.
 let ELAPSED_MS = 0;
 const CLOCK_TICK_MS = 60000;
 const CLOCK_MAX_RUNGS = 2048;   // an absurd budget widens the step instead of flooding the event loop
@@ -454,9 +437,8 @@ if (RESERVE_IS_AGENTX && TIME_BUDGET_MS != null) {
       : ''));
 }
 // ---- FAST MODE (opt-in, default OFF) ----
-// Time-boxed run (default 5h) that optimizes only through the HeadKernel track: it skips ConfigSweep,
-// TuningSkillset and Milestone. Every fast knob is a `FAST_MODE ? fast : default` ternary, so with
-// fast_mode off nothing below changes.
+// Time-boxed (default 5h), HeadKernel track only (skips ConfigSweep, TuningSkillset, Milestone).
+// Every fast knob is a `FAST_MODE ? fast : default` ternary.
 const FAST_MODE = String(A.fast_mode != null ? A.fast_mode : 'false') === 'true';
 // Fast-run wall-clock budget (default 5h), enforced by timers: a deadline flag stops new head ops,
 // and each nested head workflow has its own time bound.
@@ -479,10 +461,8 @@ const MIN_KERNEL_TASKS = Math.min(parseInt(A.min_kernel_tasks != null ? A.min_ke
 const MILESTONE_MIN_PCT = parseFloat(A.milestone_min_pct != null ? A.milestone_min_pct : 5);
 const KERNEL_BUDGET = parseInt(A.kernel_budget != null ? A.kernel_budget : (FAST_MODE ? 3 : 6), 10); // budget passed DOWN per kernel (fewer rounds in fast mode)
 const CONFIG_TUNE_ENABLED = String(A.config_tune != null ? A.config_tune : 'true') === 'true';
-// ---- TUNING SKILLSET phase (default ON) ----
-// The vendored tuning skillset (hash-pinned whole by scripts/tuning_skillset_sync.py) is run by one
-// role (tuning_specialist) as one phase between ConfigSweep and HeadKernel (that phase says why).
-// tuning_skillset="false" disables it entirely.
+// ---- TUNING SKILLSET phase (default ON; tuning_skillset="false" disables) ----
+// The vendored, hash-pinned skillset run by tuning_specialist between ConfigSweep and HeadKernel.
 const TUNING_SKILLSET_ENABLED = !GPU_FAMILY.isolate && String(A.tuning_skillset != null ? A.tuning_skillset : 'true') === 'true';
 // Under expert_skills/ so its skills are selected through the same index.yaml as every other expert
 // skill; the index entries live outside the pinned tree.
@@ -504,9 +484,8 @@ const HEAD_AUTHOR_MAX = parseInt(A.head_author_max != null ? A.head_author_max :
 const HEAD_PROTECT_PCT = parseFloat(A.head_protect_pct != null ? A.head_protect_pct : 30);
 // Corrective re-author: a head winner rejected at the e2e gate for a fixable integration posture
 const HEAD_CORRECTIVE_MAX = parseInt(A.head_corrective_max != null ? A.head_corrective_max : 2, 10);
-// SURGICAL-FIX tier (default ON): before the hours-long kernel_workflow re-author, one kernel_surgeon
-// agent makes the smallest fix for the reject diagnosis, self-verifies on the immutable unittest and
-// re-gates (most rejects are tiny seam bugs). Escalates only if that fails; surgical_fix=false skips it.
+// SURGICAL-FIX tier (default ON): before a re-author, one kernel_surgeon makes the smallest fix for the
+// reject and re-gates; escalates only if that fails. surgical_fix=false skips it.
 const SURGICAL_FIX = String(A.surgical_fix != null ? A.surgical_fix : 'true') === 'true';
 const FIXABLE_REJECT_RX = /cuda_graph_capture_unsafe|no[_ ]?binary|NO_BINARY_FOR_GPU|hipErrorNoBinaryForGpu|capture[_ ]?(unsafe|hang)|host[_ ]?sync|graph[_ ]?capture|no[_ ]?rebind[_ ]?seam|no[_ ]?engagement|not[_ ]?engaged|signature[_ ]?mismatch|wrong[_ ]?seam/i;
 // ---- CORRECTNESS-class reject (auto-correct) ----
@@ -617,10 +596,9 @@ function gateRejectReason(integ, pct_gpu_time, isolated, upperPct) {
     return 'speedup_review_pending: independent A/B confirmation required';
   return integ ? (integ.reason || integ.gate || '') : '';
 }
-// ---- DEEP MODE (opt-in, default OFF) ----
-// Long HeadKernel mode: backends co-optimize each head op across waves (kernel_workflow STATE_DIR keeps
-// progress), sharing a curated blackboard KB, toward a roofline target; an adaptive, batched e2e gate
-// validates the best candidates between waves. Every knob is gated on DEEP_MODE; excludes fast mode.
+// ---- DEEP MODE (opt-in, default OFF; excludes fast mode) ----
+// Long HeadKernel mode: backends co-optimize each head op across waves with a shared KB toward a
+// roofline target; an adaptive, batched e2e gate validates the best candidates between waves.
 const DEEP_MODE = String(A.deep_mode != null ? A.deep_mode : 'false') === 'true';
 let DEEP_HEAD_BUDGET_MS = parseInt(A.deep_head_budget_ms != null ? A.deep_head_budget_ms : 86400000, 10); // 24h for the whole HeadKernel module
 // An orchestrator budget replaces the 24h default. Deep uses the shared dispatch deadline so its burst
@@ -648,10 +626,9 @@ const DEEP_CONVERGE_STREAK = parseInt(A.deep_converge_streak != null ? A.deep_co
 const DEEP_AGENT_BUDGET = parseInt(A.deep_agent_budget != null ? A.deep_agent_budget : 820, 10); // no new waves once projected nested-agent spend reaches this (runtime cap: 1000)
 const DEEP_AGENTS_PER_BURST = parseInt(A.deep_agents_per_burst != null ? A.deep_agents_per_burst : 20, 10); // nested agents per burst, for the budget projection
 const DEEP_FINAL_ACCURACY_LIMIT = parseInt(A.deep_final_accuracy_limit != null ? A.deep_final_accuracy_limit : 500, 10); // larger gsm8k sample at the Finalize gate so a boundary candidate is decided on signal
-// ---- ACCURACY GATE (opt-in switch) ----
-// Byte-exact parity over-rejects quantized kernels (in-tolerance rounding flips borderline argmaxes).
-// accuracy_gate=gsm8k instead accepts iff cand_score >= baseline_score - accuracy_tol on a sampled
-// gsm8k subset (scripts/gsm8k_eval.py, 5-shot greedy exact_match). Default 'none' = byte/greedy parity.
+// ---- ACCURACY GATE (opt-in) ----
+// accuracy_gate=gsm8k accepts iff cand_score >= baseline_score - accuracy_tol (scripts/gsm8k_eval.py),
+// since byte parity over-rejects quantized kernels. 'none' = byte/greedy parity.
 const ACCURACY_GATE = String(A.accuracy_gate || 'none').trim();          // 'none' | 'gsm8k'
 const ACCURACY_LIMIT = parseInt(A.accuracy_limit != null ? A.accuracy_limit : 200, 10); // sampled gsm8k subset size
 const ACCURACY_TOL = parseFloat(A.accuracy_tol != null ? A.accuracy_tol : 0.01);        // allowed absolute exact_match drop vs baseline
@@ -662,9 +639,8 @@ const ACCURACY_ESCALATION = ACCURACY_FULL_LIMIT > ACCURACY_LIMIT && ACCURACY_MAR
 const ACCURACY_INPUTS = (ACCURACY_GATE !== 'none')
   ? { ACCURACY_GATE, ACCURACY_LIMIT, ACCURACY_TOL, ...ACCURACY_ESCALATION, GSM8K_EVAL_SCRIPT: `${WORKFLOW_DIR}/scripts/gsm8k_eval.py` }
   : {};
-// Simulated speculative acceptance (run_e2e forwards the switch names it finds, e.g.
-// SGLANG_SIMULATE_ACC_*) serves output that is neither deterministic nor model-faithful, so roles
-// that run parity/accuracy probes are told to serve those probes with these names unset.
+// Simulated speculative acceptance (e.g. SGLANG_SIMULATE_ACC_*) is not model-faithful: parity/accuracy
+// probes are served with these names unset.
 const CORRECTNESS_UNSET_ENV = String(A.correctness_unset_env || '').split(',')
   .map((s) => s.trim()).filter((s) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(s));
 // vLLM simulates inside the seed's --speculative-config instead (a "synthetic" rejection sampler);
@@ -676,9 +652,8 @@ const CORRECTNESS_SPEC_CONFIG = (() => {
   } catch (_) { return ''; }
 })();
 const CORRECTNESS_PROBE_ROLES = new Set(['e2e_integrator', 'director', 'config_tuner', 'tuning_specialist']);
-// The AMD authoring knowledge base (REFERENCE ONLY — facts/how-to, never decisions; agents always
-// measure). Default: sibling perf_knowledge/. Workflows enumerate candidates from
-// index/capability_index.yaml; status/perf in cards are dated evidence, not routing inputs.
+// The AMD authoring knowledge base (REFERENCE ONLY; agents always measure). Default: sibling perf_knowledge/;
+// candidates come from index/capability_index.yaml.
 let KERNEL_KNOWLEDGE_DIR = String(A.perf_knowledge_dir ||
   (WORKFLOW_DIR.replace(/\/[^/]*$/, '') + '/perf_knowledge')).replace(/\/+$/, '');
 if (GPU_FAMILY.isolate) KERNEL_KNOWLEDGE_DIR = '';
@@ -691,9 +666,7 @@ const KF_ACCURACY_INPUTS = KF_ACCURACY_GATE !== 'none'
   : {};
 let KF_SOFT_LANDED = false;
 const kfLandSoft = () => { KF_SOFT_LANDED = true; Object.assign(ACCURACY_INPUTS, KF_ACCURACY_INPUTS); };
-// Kernel-layer warm start: before round 1 a lane re-validates its kernel's top stored patches from
-// kb_artifacts/ through the normal verify gate. e2e only forwards the knobs, so every lane shares one
-// store and an orchestrator-supplied store reaches them; unset values equal the lane defaults.
+// Kernel-layer warm start: stored patches re-validated before round 1; e2e only forwards the knobs.
 const KB_ARTIFACTS_DIR = String(A.kb_artifacts_dir ||
   (WORKFLOW_DIR.replace(/\/[^/]*$/, '') + '/kb_artifacts')).replace(/\/+$/, '');
 const KB_ARGS = {
@@ -751,9 +724,8 @@ const KB_ATTEST_OUTCOME = {
 const E2E_WARM_START_TOP_N = parseInt(A.e2e_warm_start_top_n != null ? A.e2e_warm_start_top_n : 3, 10);
 const E2E_WARM_START_VALIDATE_N = parseInt(
   A.e2e_warm_start_validate_n != null ? A.e2e_warm_start_validate_n : 1, 10);
-// The same budget for a COARSE rung (`tp_any`/`workload_any`: measured at another tp or workload).
-// The bench measures the config on this box, so the stored number only orders the tries. 0 makes
-// coarse hits reference-only.
+// The same budget for a COARSE rung (`tp_any`/`workload_any`); the stored number only orders the
+// tries. 0 makes coarse hits reference-only.
 const E2E_WARM_START_VALIDATE_N_COARSE = parseInt(
   A.e2e_warm_start_validate_n_coarse != null ? A.e2e_warm_start_validate_n_coarse : 1, 10);
 // How many stored KERNELS get replayed through a fresh integrate A/B. Each one is another two server
@@ -762,15 +734,12 @@ const E2E_WARM_START_KERNELS_N = parseInt(
   A.e2e_warm_start_kernels_n != null ? A.e2e_warm_start_kernels_n : 2, 10);
 // Win-kinds rebuildable from a record alone: `patch` re-applies a diff through the overlay;
 const E2E_REPLAYABLE_KINDS = new Set(['patch', 'env', 'flag']);
-// Roles told about the warm start. Excludes e2e_integrator and director:validate, which produce the
-// authoritative numbers. tuning_specialist is included: a stored tuned artifact saves hours of search.
+// Roles told about the warm start (not e2e_integrator / director:validate, which make the authoritative numbers).
 const WARM_START_ROLES = new Set(['system_architect', 'config_tuner', 'tuning_specialist']);
 // Credentials and trust for every emitted KB command come from scripts/kb_env.sh, which run_e2e.py
 // sources too, so both programs share one definition. (shq is declared later, so quoting is inline.)
 const KB_ENV_PRELUDE = `. "${WORKFLOW_DIR}/scripts/kb_env.sh"; `;
-// Expert skills: human-authored, validated recipes (perf_knowledge/expert_skills/) used as advisory
-// high priors that roles reproduce and gate by the usual on-box A/B; never override measurement.
-// Default off (use_expert_skills="true" enables); flag and dir are passed to the kernel layer.
+// Expert skills (perf_knowledge/expert_skills/): advisory priors, gated by the usual A/B. Default off.
 const USE_EXPERT_SKILLS = !GPU_FAMILY.isolate && String(A.use_expert_skills != null ? A.use_expert_skills : 'false') === 'true';
 const EXPERT_SKILLS_DIR = String(A.expert_skills_dir ||
   (KERNEL_KNOWLEDGE_DIR + '/expert_skills')).replace(/\/+$/, '');
@@ -833,9 +802,7 @@ function resolveTargetShape() {
     return [declaredOr(ISL_DECLARED), declaredOr(OSL_DECLARED),
             haveDeclared ? 'declared_args' : 'synthetic_default'];
   }
-  // Use an explicit observed shape if given; never guess or hard-code a corpus average (it moves
-  // with corpus, tokenizer and window). Otherwise the baseline bench measures it and
-  // adoptMeasuredShape() installs it, which is why no kernel work starts before the baseline.
+  // An explicit observed shape, else the baseline bench measures it (adoptMeasuredShape); never guess.
   const obsIsl = parseInt(AGENTX.observed_isl, 10);
   const obsOsl = parseInt(AGENTX.observed_osl, 10);
   if (obsIsl > 0 && obsOsl > 0) return [obsIsl, obsOsl, 'agentx_observed'];
@@ -865,9 +832,8 @@ function adoptMeasuredShape(isl, osl, where) {
     + `(ratio ${(ISL / Math.max(1, OSL)).toFixed(1)}:1). Roles size kernels against this.`);
   return true;
 }
-// The baseline summary can land after Setup returns (a leg relaunched after a hardware fault), so
-// the prompt builder also retries adoption lazily: the first prompt built after the summary
-// appears installs the real shape. A no-op once measured.
+// The baseline summary can land after Setup returns, so the prompt builder retries adoption lazily
+// (a no-op once measured).
 function ensureMeasuredShape() {
   if (SHAPE_IS_MEASURED || !IS_AGENTX) return SHAPE_IS_MEASURED;
   // EVAL_DIR is assigned by Setup; before that there is no baseline to read.
@@ -1072,9 +1038,8 @@ const MEASUREMENT_MODE = String(A.measurement_mode || 'warm_server');
 const PARITY_REPLICAS = parseInt(A.parity_replicas != null ? A.parity_replicas : 1, 10);
 const SEARCH_REPLICAS = parseInt(A.search_replicas != null ? A.search_replicas : 1, 10);
 const VALIDATION_REPLICAS = parseInt(A.validation_replicas != null ? A.validation_replicas : 3, 10);
-// Validation has its own mode so the final re-measure can be stricter (isolated_server +
-// validation_replicas=3 adds the boot-to-boot dispersion test). Default warm_server: isolated
-// validation is 6-12 serialized cold boots and can overrun FINAL_RESERVE_MS.
+// Validation's own mode (isolated_server + validation_replicas=3 adds the boot-to-boot test). Default
+// warm_server: isolated validation is 6-12 cold boots and can overrun FINAL_RESERVE_MS.
 const VALIDATION_MEASUREMENT_MODE = String(A.validation_measurement_mode || 'warm_server');
 // Samples follow the mode: warm_server is one timed round per leg; isolated uses validation_replicas.
 const VALIDATION_SAMPLES = VALIDATION_MEASUREMENT_MODE === 'warm_server' ? 1 : VALIDATION_REPLICAS;
@@ -1124,9 +1089,8 @@ function evalDirDivergence(override, returned) {
 }
 const MODEL_NAME_HINT = (MODEL_PATH || KERNEL_PATH).replace(/\/+$/, '').split('/').pop();
 
-// Phase-scoped driving (so a long run survives host-session compaction): args.phases = subset of
-// {setup,config,tune,head,kernel,final}, default 'all'. State crosses phases via the return value (no
-// fs): pass the prior return back as args.state. Unrequested phases load carried state.
+// Phase-scoped driving: args.phases subset of {setup,config,tune,head,kernel,final} (default 'all');
+// pass the prior return back as args.state. Unrequested phases load carried state.
 const PHASES = String(A.phases || 'all').split(',').map(s => s.trim()).filter(Boolean);
 const RUN_ALL = PHASES.includes('all');
 // Fast mode skips ConfigSweep, TuningSkillset and Milestone: everything comes from HeadKernel within
@@ -1204,8 +1168,7 @@ const AGENTX_PREPARATION_SCHEMA = obj({
   }, ['head_candidates', 'kernel_candidates']),
 }, ['delivery_path', 'prepared']);
 
-// Result of the ensure_flydsl provisioning gate (build-on-demand). ok=true iff flydsl is importable
-// (flydsl + kernels.moe_gemm_2stage) after sourcing env_file; built distinguishes a fresh build from reuse.
+// Result of the ensure_flydsl gate: ok iff flydsl (+ kernels.moe_gemm_2stage) imports after sourcing env_file.
 const FLYDSL_GATE_SCHEMA = obj({
   ok: { type: 'boolean' }, built: { type: 'boolean' },
   env_file: { type: 'string' }, version: { type: 'string' }, reason: { type: 'string' },
@@ -1241,15 +1204,13 @@ const KB_RESOLVE_SCHEMA = obj({
   // `read_plane` is the first rung that saw anything, not necessarily the one that answered.
   curation: { type: 'object', additionalProperties: true },
 }, []);
-// Result of the tuning-skillset phase. pre/post are its own isolated-server A/B legs (not the run
-// baseline), so tuning_delta_pct is an attributable share. No accept is banked without
-// engagement_verified.
+// Result of the tuning-skillset phase: pre/post are its own isolated A/B legs, so tuning_delta_pct is
+// an attributable share. No accept is banked without engagement_verified.
 const TUNING_SCHEMA = obj({
   ran: { type: 'boolean' }, mode: { type: 'string' }, skills_used: arrStr,
   preflight: { type: 'object', additionalProperties: true },
   ops_tuned: arrObj, artifacts: arrStr,
-  // Deploy bundle for tuned DATA (config tables a library reads from its package dir, caches to
-  // drop), which the PYTHONPATH overlay can't carry: EVAL_DIR/tuning/deploy/{MANIFEST.json,
+  // Deploy bundle for tuned DATA the overlay can't carry: EVAL_DIR/tuning/deploy/{MANIFEST.json,
   // tuning_patch.diff,files/,deploy.sh}, folded into EVAL_DIR/final/ by Finalize.
   deploy_bundle: { type: 'string' }, deploy_verified: { type: 'boolean' },
   cache_invalidation: arrStr,
@@ -1835,8 +1796,8 @@ Return ONLY the structured JSON the ${standaloneExtraction ? 'workflow handoff r
 
 // Resilient agent wrapper: retry a failed agent a few times, then degrade to null for the callers'
 const AGENT_TIMEOUT_MS = parseInt(A.agent_timeout_ms != null ? A.agent_timeout_ms : (FAST_MODE ? 2700000 : 7200000), 10);
-// The guard abandons the PROMISE, not the agent: a timed-out attempt keeps running its servers and legs,
-// so a retry runs beside it on the same GPUs and files. agent_timeout_retry=false degrades to null instead.
+// The guard abandons the PROMISE, not the agent (its servers keep running), so a retry runs beside it;
+// agent_timeout_retry=false degrades to null instead.
 const AGENT_TIMEOUT_RETRY = String(A.agent_timeout_retry != null ? A.agent_timeout_retry : 'true') !== 'false';
 // Process-safety rules prepended to EVERY agent prompt at the one `agent()` funnel: no
 const PROCESS_SAFETY = `## PROCESS SAFETY (a violation can kill the caller's orchestrator, failing the whole task)
@@ -1895,9 +1856,8 @@ function atReserveFloor() {
   return TIME_BUDGET_MS != null && !FINAL_PHASE_STARTED &&
     remainingMs() - FINAL_RESERVE_MS <= AGENT_TIMEOUT_FLOOR_MS;
 }
-// A required checkpoint write (copy + hash, no GPU, 4-8min) is not bounded by the reserve cap: up to
-// 30min, passed only at requireE2EValidationCheckpoint. A hung writer is not retried beside itself
-// (two writers would leave digests disagreeing with assets).
+// A required checkpoint write (copy + hash, 4-8min) gets up to 30min outside the reserve cap; a hung
+// writer is not retried beside itself (digests would disagree with assets).
 const CHECKPOINT_COMMIT_TIMEOUT_MS = 30 * 60000;
 function checkpointTimeoutFor() {
   return Math.max(agentTimeoutFor(), Math.min(AGENT_TIMEOUT_MS, CHECKPOINT_COMMIT_TIMEOUT_MS));
@@ -1917,9 +1877,8 @@ function ablLaneArgs() {
   return { ablation_arm: ABL_RAW_ARM, ablation_seed: String(A.ablation_seed || '') };
 }
 const ABL_SEED = String(A.ablation_seed || 'geak-ablation-2026');
-// Pilot wall-clock limits, not calibrated thresholds (see study.json): preparation, the
-// implementation trial and an audited continuation each have their own cap. Validation is never
-// cut; it is the run's FINAL_RESERVE.
+// Pilot wall-clock caps (see study.json) for preparation, the implementation trial and an audited
+// continuation. Validation is never cut (FINAL_RESERVE).
 const ABL_IMPL_MS = parseInt(A.ablation_head_trial_ms != null ? A.ablation_head_trial_ms : 1200000, 10);
 const ABL_PREP_MS = parseInt(A.ablation_prep_ms != null ? A.ablation_prep_ms : 1200000, 10);
 const ABL_AUDIT_MS = parseInt(A.ablation_audit_ms != null ? A.ablation_audit_ms : ABL_IMPL_MS, 10);
@@ -1938,9 +1897,8 @@ function ablDraw(key) {
   for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
   return ((h >>> 0) % 1000000) / 1000000;
 }
-// B4 readiness (not a gain claim; adoption still needs the A/B): an exact candidate identity hash
-// that differs from the frozen incumbent, plus the compile/correctness records the authoring layer
-// produced. Integration is reported, never inferred.
+// B4 readiness (not a gain claim): an exact candidate identity hash differing from the frozen
+// incumbent, plus the authoring layer's compile/correctness records.
 function ablCandId(c) {
   const body = [c && c.final_patch, c && c.code_patch, c && c.apply_env, c && c.apply_flags,
     c && c.tuning_artifact, c && c.kernel_eval_dir].map((x) => String(x || '')).join('\u0000');
@@ -1992,9 +1950,8 @@ function routeOptsFor(opts, attempt, prompt) {
   return opts;
 }
 
-// --- Expt-3 complexity routing (INLINE; canonical + tested source: routing/tier_map.js) ------
-// A thrown agentTimeoutFor() must NOT silently disarm the hung-agent guard (return 0). Fall back to the
-// un-budgeted AGENT_TIMEOUT_MS -- a known >0 bound -- so a hung cheap attempt is still caught and escalated.
+// --- Expt-3 complexity routing (INLINE; canonical: routing/tier_map.js) ------
+// A thrown agentTimeoutFor() falls back to AGENT_TIMEOUT_MS so the hung-agent guard stays armed.
 function __routeAgentTimeoutMs() { try { return agentTimeoutFor(); } catch (e) { return AGENT_TIMEOUT_MS; } }
 // <<ROUTING-INLINE-START>> (routing/routing_dryrun.js extracts between these sentinels and runs it;
 const ROUTE_MODEL_STRONG = 'claude-opus-5-5';
@@ -2023,9 +1980,8 @@ function __routeLabelPrefix(label) {
   return sp >= 0 ? s.slice(0, sp) : s;
 }
 function __routeReadFile() {
-  // A deterministic in-runtime verifier: real fs on the standalone Node runtime (Path B); absent on the
-  // native Workflow child (Path A) until a host verifier is bound (Gate-2). Returns a
-  // readFile(path)->string|null, or null when no verifier is available in this runtime.
+  // Deterministic in-runtime verifier: readFile(path)->string|null on Node (Path B), null when the
+  // runtime has none (native Workflow, Path A).
   try {
     var fs = require('fs');
     if (fs && typeof fs.readFileSync === 'function') {
@@ -2172,10 +2128,8 @@ async function safeAgent(prompt, opts, tries = 3, timeoutFor = agentTimeoutFor) 
   return null;
 }
 
-// --- FlyDSL provisioning gate ----
-// Once strategize routes a flydsl backend onto any candidate, the orchestrator (not the architect
-// LLM) runs the ensure_flydsl skill before any consumer can select it (roles/system_architect.md
-// §0a). Reuse-or-build is decided only by ensure_flydsl.sh's own version gate.
+// --- FlyDSL provisioning gate: once strategize routes a flydsl backend, the orchestrator runs
+// ensure_flydsl before any consumer selects it (roles/system_architect.md §0a).
 let flydslProvisioned = false;   // guard so the two call sites (strategize / re-strategize) provision at most once
 const _wantsFlydsl = (c) => ((c && c.candidate_backends) || []).some((b) => String(b).toLowerCase() === 'flydsl');
 const flydslRouted = (...queues) => queues.some((q) => (q || []).some(_wantsFlydsl));
@@ -2746,9 +2700,8 @@ async function extractWithBaseline(role, phase, intro, inputs, opts) {
       notes: `no frozen baseline after ${BASELINE_EXTRACT_RETRIES} re-extractions ` +
         `(baseline_overlay/ + meta.candidate_bind required as the speedup denominator) — ${ext.notes || ''}` };
   }
-  // source_delivery_required is set only by the AgentX preparation reader, whose mode returned at
-  // reusePreparedUT (verifySourceDelivery ran at packing). Reaching here means source evidence is
-  // required on a path that cannot hash kernel_src (no filesystem), so fail closed.
+  // source_delivery_required is set only by the AgentX preparation reader; here no filesystem can
+  // hash kernel_src, so fail closed.
   if (smokeOk(ext) && head.source_delivery_required === true) {
     return { ...ext, smoke: 'fail', unittest_smoke: 'fail', source_delivery_failed: true,
       smoke_detail: 'source delivery incomplete: this head requires source evidence, but it was ' +
@@ -2794,9 +2747,8 @@ const bankAccepted = (list, e, kr) => {
   if (KF_ON && k.op_kind === 'fusion') kfBanked(list[list.length - 1]);
 };
 
-// An integrator abandoned at the reserve boundary is still measuring; with no FINISH retry allowed
-// inside the reserve, its late return is this A/B's only verdict. Wait for it through at most the
-// first LATE_VERDICT_RESERVE_FRAC of the reserve, never into AGENTX_FINAL_PHASE_MS.
+// An integrator abandoned at the reserve boundary is still measuring: wait for its late verdict through
+// at most LATE_VERDICT_RESERVE_FRAC of the reserve, never into AGENTX_FINAL_PHASE_MS.
 const LATE_VERDICT_RESERVE_FRAC = 0.25;
 async function adoptAbandonedVerdict(integ, label) {
   const run = ABANDONED_RUNS.get(label);
@@ -2822,9 +2774,8 @@ async function adoptAbandonedVerdict(integ, label) {
   return late;
 }
 
-// Run ONE integrate A/B and GUARANTEE both legs complete: if the integrator returns incomplete,
-// re-invoke it in resume mode for the missing leg (up to AB_FINISH_RETRIES). Every integrate site
-// uses this, so an A/B never ends after the reference leg alone.
+// Run ONE integrate A/B and GUARANTEE both legs: an incomplete verdict re-invokes the integrator for
+// the missing leg (up to AB_FINISH_RETRIES). Every integrate site uses this.
 const SPEEDUP_REVIEW_RESULTS = new Map();
 const REVIEW_TIMEOUT_HEADROOM = 1.25;
 const ACCURACY_ESCALATION_MS = 30 * 60000;
@@ -2975,9 +2926,8 @@ async function runIntegrateBothLegs(intro, inputs, label, phaseName) {
   return integ;
 }
 
-// Lightweight SURGICAL FIX (Tier 1 of the corrective): one kernel_surgeon agent makes the smallest
-// fix that keeps the isolated win, self-verifies on the immutable unittest, and returns a
-// kernel_workflow-shaped result, or null to escalate to the heavy re-author.
+// Lightweight SURGICAL FIX (Tier 1 of the corrective): one kernel_surgeon makes the smallest fix,
+// self-verifies on the unittest, and returns a kernel_workflow-shaped result, or null to escalate.
 const SURGEON_SCHEMA = obj({
   fixed: { type: 'boolean' }, final_patch: { type: 'string' }, final_geomean: { type: 'number' },
   eval_dir: { type: 'string' }, root_cause: { type: 'string' }, note: { type: 'string' },
@@ -3119,9 +3069,8 @@ async function tryCorrectiveReauthor(spec) {
   return { banked: false };
 }
 
-// --- FAST-MODE wall-clock control (no-op unless FAST_MODE) ----
-// Date.now() is unavailable here (it would break resume), so budgets use setTimeout: a one-shot flag
-// stops the head loop STARTING new ops, and fastBoundedWorkflow() caps each nested kernel workflow.
+// --- FAST-MODE wall-clock control (no-op unless FAST_MODE): setTimeout budgets (no Date.now()); a
+// one-shot flag stops new head ops, fastBoundedWorkflow() caps each nested kernel workflow.
 let FAST_DEADLINE_HIT = false;
 if (FAST_MODE && typeof setTimeout === 'function' && FAST_HEAD_DEADLINE_MS > 0) {
   setTimeout(() => {
@@ -3129,9 +3078,8 @@ if (FAST_MODE && typeof setTimeout === 'function' && FAST_HEAD_DEADLINE_MS > 0) 
     log(`[fast-mode] head-dispatch deadline (${Math.round(FAST_HEAD_DEADLINE_MS / 60000)}min) reached — no NEW head ops will start; finishing the in-flight head then proceeding to Finalize/Validate within the ${Math.round(FAST_BUDGET_MS / 60000)}min budget.`);
   }, FAST_HEAD_DEADLINE_MS);
 }
-// A nested kernel workflow raced against the tightest of the fast-mode cap, B4's remaining
-// implementation cap (ABL_NESTED_CAP_MS, set by the head loop; null = none) and the trace-replay
-// reserve bound. On expiry it resolves null, which callers treat as "no kernel".
+// A nested kernel workflow raced against the tightest cap (fast mode, ABL_NESTED_CAP_MS, trace-replay
+// reserve); on expiry it resolves null ("no kernel").
 let ABL_NESTED_CAP_MS = null;
 const megaLaneFit = (a) => (a.mode !== 'mega' || !agentxGuardsOn() ? a : { ...a, mega_time_budget_s: Math.max(1800,
   Math.min(Number(a.mega_time_budget_s) || Infinity, Math.floor((searchWindowMs() - agentxAbMs(2)) / 1000) - 600)) });
@@ -3173,9 +3121,8 @@ function logLaneAtReserve(label) {
   log(`  [time-budget] nested kernel workflow ${label || ''} still running at the final reserve — abandoning (null).`);
 }
 
-// --- DEEP-MODE wall-clock control (no-op unless DEEP_MODE) ----
-// Same mechanism: a one-shot flag stops NEW co-opt waves once the HeadKernel budget is spent, and
-// deepBoundedWorkflow() caps each nested kernel_workflow burst so one backend can't stall a wave.
+// --- DEEP-MODE wall-clock control (no-op unless DEEP_MODE): a one-shot flag stops NEW waves once the
+// budget is spent; deepBoundedWorkflow() caps each nested burst.
 let DEEP_DEADLINE_HIT = false;
 if (DEEP_MODE && typeof setTimeout === 'function' && DEEP_HEAD_BUDGET_MS > 0) {
   setTimeout(() => {
@@ -3193,9 +3140,8 @@ if (TIME_HEAD_DEADLINE_MS != null && typeof setTimeout === 'function' && TIME_HE
     log(`[time-budget] dispatch deadline (${Math.round(TIME_HEAD_DEADLINE_MS / 60000)}min of ${Math.round(TIME_BUDGET_MS / 60000)}min budget) reached — no NEW head/milestone work will start; finishing in-flight then proceeding to Finalize/Report/Validate before the hard kill.`);
   }, TIME_HEAD_DEADLINE_MS);
 }
-// --- RESERVE BOUNDARY ----
-// The one flag saying "the reserve has begun" (it also bounds the Finalize-gate drain): a single
-// absolute setTimeout, so unlike remainingMs() it cannot drift. Inert without time_budget_s.
+// --- RESERVE BOUNDARY: one absolute setTimeout flag (cannot drift like remainingMs()); it also
+// bounds the Finalize-gate drain. Inert without time_budget_s.
 let TIME_FINAL_DEADLINE_HIT = false;
 if (TIME_BUDGET_EFFECTIVE_MS != null && typeof setTimeout === 'function' && TIME_BUDGET_EFFECTIVE_MS > 0) {
   setTimeout(() => {
@@ -3272,9 +3218,8 @@ function searchWindowShort(what) {
   return windowShort(() => AGENTX_EXTRACT_S * 1000 + agentxLaneStartMs(), what, 'SKIPPED',
     'kernel extraction plus one kernel lane and its A/B need. Going straight to Finalize and Validate');
 }
-// kernel_lane.js starts no round after deadline_epoch, so the stop is a lane tail ahead of the boundary;
-// no_stop_s past the window leaves the TechLead free to end it early. No clock (Date.now() breaks
-// resume): ONE `date +%s` read, anchored to ELAPSED_MS; unreadable, only the backstop bounds the lane.
+// kernel_lane.js starts no round after deadline_epoch. No clock (Date.now() breaks resume): ONE
+// `date +%s` read anchored to ELAPSED_MS; unreadable, only the backstop bounds the lane.
 const CLOCK_SCHEMA = obj({ epoch: { type: 'number' } }, ['epoch']);
 let EPOCH_AT_T0 = null;
 async function epochNow(phaseName) {
@@ -3313,9 +3258,8 @@ async function laneDeadlineArgs(label, phaseName, windowAbs = 0) {
 }
 // Backstop: never wait for a lane past the boundary.
 const laneReserveCapMs = () => (agentxGuardsOn() ? Math.max(AGENT_TIMEOUT_FLOOR_MS, searchWindowMs()) : null);
-// Validate's blocks are canonical windows and the reserve holds one pair of them, so the Director gets
-// the epoch it must return by and what a block costs, and starts nothing that cannot finish
-// (roles/director.md). After it, the workflow keeps AGENTX_POST_VALIDATE_S to return.
+// The Director gets the epoch Validate must return by and a block's cost (roles/director.md);
+// the workflow keeps AGENTX_POST_VALIDATE_S after it to return.
 const AGENTX_POST_VALIDATE_S = 600;
 async function validateDeadlineArgs() {
   if (!IS_AGENTX || TIME_BUDGET_MS == null) return {};
@@ -3370,9 +3314,8 @@ function withGpus(sem, c, fn) {
   const n = gpuNeed(c);
   return n === 1 ? sem.with([c.gpu_id], () => fn(null)) : sem.with(n, fn);
 }
-// kernel_lane.js args of a candidate holding group g (A07, A22): only the lane's own multi-GPU
-// arguments: the group as ONE job and HeadKernel's op_spec from prepared_ut.result. The lane reads
-// the UT's time limit from the task itself. Without a group: nothing, so the call is unchanged.
+// kernel_lane.js args of a candidate holding group g (A07, A22): the group as ONE job and HeadKernel's
+// op_spec. Without a group: nothing.
 function multiGpuLaneArgs(c, ext, g) {
   if (!g) return {};
   return { gpu_ids: g.join(','), gpus_per_job: g.length,
@@ -3558,9 +3501,7 @@ function applyOpIdentityGuard(queue, stage) {
 }
 
 // ---- MERGING A RECOVERED CONFIGURATION INTO THE ONE THIS RUN WAS HANDED ----
-// A stored e2e record holds a WHOLE launch configuration. The launcher's flag/env expansion is
-// last-wins, so a key both sides pin would apply in join order; merge here instead, naming every key
-// once and reporting what changed.
+// Launcher flag/env expansion is last-wins, so merge here: every key once, changes reported.
 
 // Flags that may legitimately repeat (deduping `--lora-path` would drop adapters); every other flag
 // here is a scalar. Grow it only with evidence.
@@ -3680,8 +3621,7 @@ const describeOverrides = (overrides) => (overrides || []).map(
     `${o.recalled_value == null ? '(set)' : o.recalled_value}`).join('; ');
 
 // PHASE: Setup + Baseline profile + Strategize  (gated; else load carried state)
-// Module A's outputs, folded into the ordinary state variables at their declarations below (Module A
-// runs BEFORE Profile so the Top-N is taken on the adopted config). Off-values make each fold a no-op.
+// Module A's outputs fold in below (it runs BEFORE Profile); off-values make each fold a no-op.
 let kbSeedTput = 0;
 let kbSeedOverlay = '';
 const kbSeedKernels = [];
@@ -3850,7 +3790,7 @@ const KF_CANDIDATE_SCHEMA = obj({
   exclusive_with: arrStr,
   fallback: { type: ['string', 'null'] },
   kernels: arrStr, phases: arrStr,
-  mega: { type: 'boolean' }, required_gpu_count: { type: 'number' }, comm: arrStr,
+  mega: { type: 'boolean' }, required_gpu_count: { type: 'number' }, comm: arrStr, mono: { type: 'object' },
 }, ['id']);
 const KF_OPPORTUNITY_SCHEMA = obj({
   topk_json: { type: 'string' }, report_path: { type: 'string' }, digest_md: { type: 'string' },
@@ -3866,7 +3806,7 @@ const KF_CAND_KEYS = ['id', 'rank', 'level', 'region', 'kernels', 'phases', 'occ
   'difficulty', 'bitwise_exact', 'exclusive_with', 'language', 'fallback', 'fused_design',
   'single_kernel_gain_pct_expected', 'route', 'gain_basis', 'mega', 'required_gpu_count', 'comm',
   'est_gain_pct_lower', 'est_gain_pct_upper', 'shared_gain_pct', 'fusion_only_gain_pct', 'per_m_route',
-  'composes_with', 'step_deltas'];
+  'composes_with', 'step_deltas', 'mono'];
 const KF_ROUTE_KEYS = ['id', 'rank', 'level', 'region', 'kernels', 'phases', 'm_range', 'seam',
   'region_pct_device_time', 'est_gain_pct_expected', 'single_kernel_gain_pct_expected', 'route', 'difficulty',
   'bitwise_exact', 'exclusive_with', 'fallback', 'mega', 'required_gpu_count', 'comm',
@@ -3938,6 +3878,7 @@ async function kfProfile(phaseName) {
         MODEL_PATH, SERVER_FLAGS: curFlags, SERVER_ENV: curEnv, OVERLAY: curOverlay || '(none)',
         LAUNCH_SCRIPT: LAUNCH_SCRIPT || '(none)', WORKLOAD,
         IMPLEMENTABLE_LEVELS: KF_LEVELS, UNSUPPORTED_PATTERNS: KF_UNSUPPORTED,
+        ...(KF_MONO && CONC <= KF_MONO_CONC ? { MONO_HANDOFF: `${WORKFLOW_DIR}/roles/_fragments/kf_mono.md` } : {}),
         ...(A.kf_source_dirs ? { SOURCE_DIRS: String(A.kf_source_dirs) } : {}),
         ...(KF_TASK ? { OPERATOR_CONSTRAINTS: KF_TASK } : {}),
       }), { phase: phaseName, label: 'fusion_analyst:analyze', schema: KF_OPPORTUNITY_SCHEMA }, 2, kfTimeout(3600000));
@@ -4344,14 +4285,14 @@ const kfSlotExt = (cands) => { const c = cands.find((x) => x.kf); return c && { 
   target_callable: c.kfx.target_callable || c.kf.target_callable }; };
 const kfHeadSpec = (cand) => (!cand.kf ? {} : { op_kind: cand.kfx.op_kind, shapes: cand.kfx.shapes,
   dtype: cand.kfx.dtype, task_dir: cand.kfx.task_dir, pct_gpu_time: cand.kf.pct_gpu_time });
+const kfCmd = (cmd, label, phase, schema) => safeAgent('Run EXACTLY this command and nothing else:\n```bash\n' + cmd +
+  '\n```\nIt prints one JSON object (and exits 1 when the check fails). Return that object EXACTLY as printed. ' +
+  'Do NOT modify any file and do NOT run anything else.', { phase, label, effort: 'low', schema }, 1, () => 10 * 60000);
 async function kfOverlayGate(integ, inputs, phaseName) {
   const kr = (inputs && inputs.KERNEL_RESULT) || {};
   if (kr.op_kind !== 'fusion' || !(integ && ['accepted', 'stack'].includes(integ.gate) && integ.accepted_overlay)) return integ;
-  const check = await safeAgent('Run EXACTLY this command and nothing else:\n```bash\n' +
-    `python3 "${WORKFLOW_DIR}/scripts/fusion_overlay_check.py" --overlay "${integ.accepted_overlay}" ` +
-    `--initial "${inputs.CURRENT_OVERLAY || ''}" --root "${EVAL_DIR}"\n` + '```\nIt prints one JSON object (and exits 1 ' +
-    'when the check fails). Return that object EXACTLY as printed. Do NOT modify any file and do NOT run anything else.',
-    { phase: phaseName, label: `overlay-check ${kr.short_name}`, effort: 'low', schema: KF_OVERLAY_CHECK_SCHEMA }, 1, () => 10 * 60000);
+  const check = await kfCmd(`python3 "${WORKFLOW_DIR}/scripts/fusion_overlay_check.py" --overlay "${integ.accepted_overlay}" ` +
+    `--initial "${inputs.CURRENT_OVERLAY || ''}" --root "${EVAL_DIR}"`, `overlay-check ${kr.short_name}`, phaseName, KF_OVERLAY_CHECK_SCHEMA);
   if (check && check.ok === true) return { ...integ, overlay_check: check };
   const why = check ? (check.problems || []).join('; ') || 'not ok' : 'the check did not run';
   log(`[kf] ${kr.short_name}: accepted overlay ${integ.accepted_overlay} failed validation: ${why}`);
@@ -4368,18 +4309,82 @@ async function kfHandbackGate(c, taskDir, lane, phaseName) {
   const laneJson = JSON.stringify({ validation_status: lane.validation_status || '', timing_basis: lane.timing_basis || '',
     final_weighted: lane.final_weighted ?? lane.isolated_speedup ?? null, final_geomean: lane.final_geomean ?? null,
     report_path: lane.report_path || (ev ? `${ev}/tech_lead_report.md` : '') });
-  const res = await safeAgent('Run EXACTLY this command and nothing else:\n```bash\n' +
-    `python3 ${shq(`${WORKFLOW_DIR}/scripts/fusion_handback.py`)} assemble --check --task-dir ${shq(taskDir)} ` +
+  const res = await kfCmd(`python3 ${shq(`${WORKFLOW_DIR}/scripts/fusion_handback.py`)} assemble --check --task-dir ${shq(taskDir)} ` +
     `--final-patch ${shq(lane.final_patch || '')} --out ${shq(out)} --lane-result ${shq(laneJson)} ` +
-    `--region ${shq(JSON.stringify({ phases: c.phases || [], m_range: c.m_range || '', ...kfPick(kfRegionOf(c), ['required_gpu_count']) }))}\n` + '```\nIt prints ' +
-    'one JSON object (and exits 1 when the check fails). Return that object EXACTLY as printed. Do NOT modify any ' +
-    'file and do NOT run anything else.',
-    { phase: phaseName, label: `handback ${c.short_name}`, effort: 'low', schema: KF_HANDBACK_SCHEMA }, 1, () => 10 * 60000);
+    `--region ${shq(JSON.stringify({ phases: c.phases || [], m_range: c.m_range || '', ...kfPick(kfRegionOf(c), ['required_gpu_count']) }))}`,
+    `handback ${c.short_name}`, phaseName, KF_HANDBACK_SCHEMA);
   const why = !res ? 'the hand-back check did not run' : res.ok === true ? '' : (res.problems || []).join('; ') || 'not ok';
   kfRecord.handbacks.push({ short_name: c.short_name, handback: out, ok: !why, ...(why ? { reason: why.slice(0, 600) } : {}),
     warnings: ((res && res.warnings) || []).slice(0, 5) });
   if (why) log(`[kf] ${c.short_name}: hand-back rejected: ${why}`);
   return why;
+}
+
+// KF L4 MonoKernel (kf_mono_mode; roles/_fragments/kf_mono.md): at conc <= kf_mono_max_conc, kf_mono_lane.js prep
+// (pack, freeze, verify) -> layer_author.js (or kf_mono_handback / kf_mono_runner=external) -> land (analyze, apply) -> A/B.
+const KF_MONO = KF_ON && String(A.kf_mono_mode || 'false') === 'true';
+const KF_MONO_CONC = parseInt(A.kf_mono_max_conc, 10) || 16;
+const KF_MONO_HB = String(A.kf_mono_handback || '');
+const KF_MONO_LANE = { scriptPath: `${WORKFLOW_DIR}/kf_mono_lane.js` };
+const kfMonoBase = () => ({ workflow_dir: WORKFLOW_DIR, kernel_workflow_dir: KERNEL_WF_DIR, framework: BACKEND,
+  out: `${EVAL_DIR}/kernel_fusion/mono`, tp: SERVING_TP, framework_version: A.kf_mono_framework_version });
+let kfMonoRun = null;
+function kfMonoStart() {
+  if (!KF_MONO || kfMonoRun || !kfRecord.candidates || (kfRecord.mono || {}).status === 'accepted') return;
+  if (CONC > KF_MONO_CONC) return void (kfRecord.mono = { status: 'skipped', reason: `concurrency ${CONC} > ${KF_MONO_CONC}` });
+  const group = GPU_LIST.slice(-SERVING_TP).join('+'), ext = String(A.kf_mono_runner || '') === 'external';
+  kfRecord.mono = { status: 'running' };
+  kfMonoRun = (async () => {
+    const prep = await workflow(KF_MONO_LANE, { ...kfMonoBase(), step: 'prep', conc: CONC, max_conc: KF_MONO_CONC,
+      candidates: kfRecord.candidates.filter((c) => c.level === 'L4'), min_gain_pct: A.kf_mono_min_gain_pct,
+      gpus: GPU_LIST.length, model_path: MODEL_PATH, serve_flags: curFlags, env: curEnv, gfx: EXPECTED_GFX, isl: ISL,
+      osl: OSL, workload_kind: WORKLOAD_KIND, freeze: !KF_MONO_HB && !ext, tp_group: group, prune_cache: A.kf_mono_prune_cache });
+    const r = { status: prep.status, reason: prep.reason || '', pick: (prep.handoff || {}).pick, pack_dir: prep.pack_dir,
+      task_dir: prep.task_dir || '', handoff: kfPick(prep.handoff || {}, ['layer_kind', 'layer_class', 'est_gain_pct', 'decode_share']) };
+    if (!['packed', 'frozen'].includes(prep.status) || KF_MONO_HB) return { ...r, handback: KF_MONO_HB && prep.pack_dir ? KF_MONO_HB : '' };
+    if (ext) return { ...r, status: 'awaiting_handback', reason: `pack ${prep.pack_dir}: rerun with kf_mono_handback=<dir>` };
+    const la = await workflow({ scriptPath: `${KERNEL_WF_DIR}/layer/layer_author.js` }, layerModeArgs({
+      ...kfPick(A.kf_mono_args || {}, LAYER_MODE_FORWARD), task_dir: r.task_dir, gpu_ids: group }, KERNEL_WF_DIR)) || {};
+    const hb = la.status === 'delivered' && la.handback && la.handback.status === 'ok' ? la.handback.dir : '';
+    return { ...r, handback: hb, layer: { status: la.status, reason: String(la.reason || '').slice(0, 600) },
+      ...(hb ? {} : { status: 'layer_failed', reason: String(la.reason || la.status || 'no hand-back').slice(0, 600) }) };
+  })().catch((e) => ({ status: 'error', reason: String(e).slice(0, 600) }));
+}
+async function kfMonoLand() {
+  if (!kfMonoRun) return;
+  const r = await kfMonoRun, m = kfRecord.mono = r;
+  kfMonoRun = null;
+  if (!r.handback || searchClosed('kf mono A/B')) return log(`[kf] mono: ${r.status} ${r.reason || ''}`);
+  const land = await workflow(KF_MONO_LANE, { ...kfMonoBase(), step: 'land', handback: r.handback, pack_dir: r.pack_dir,
+    task_dir: r.task_dir, base_overlay: curOverlay || '' }).catch((e) => ({ status: 'error', reason: String(e) }));
+  const an = land.analysis || {}, c = kfRegions.get(String(r.pick)) || { id: r.pick };
+  Object.assign(m, { status: land.status, reason: land.reason || '', analysis: kfPick(an, ['verdict', 'speedup_vs_native',
+    'covered_weight_share', 'est_e2e_gain_pct', 'problems', 'warnings']) });
+  if (land.status !== 'applied') return log(`[kf] mono hand-back ${land.status}: ${land.reason}`);
+  const name = kfShortOf(c), iso = Number(an.speedup_vs_native) || 0, pct = Number(c.region_pct_device_time) || 0;
+  const inputs = { EVAL_DIR, MODEL_PATH, GPU_ID: GPU_LIST[0], WORKLOAD, NOISE_BAND_PCT: NOISE_BAND,
+    KERNEL_RESULT: { short_name: name, winner_kind: 'overlay', op_kind: 'fusion', fusion_id: String(r.pick),
+      target_callable: land.target, verified_isolated_speedup: iso, pct_gpu_time: pct, handback: r.handback },
+    MONO_CAND_OVERLAY: land.cand_overlay, MONO_TP: SERVING_TP,
+    MONO_ENGAGEMENT_CMD: `python3 ${WORKFLOW_DIR}/scripts/kf_mono.py engagement --tp ${SERVING_TP} <candidate server log(s)>`,
+    CURRENT_OVERLAY: curOverlay, CURRENT_FLAGS: curFlags, CURRENT_ENV: curEnv, CURRENT_THROUGHPUT: curTput,
+    SKILL_DIR: WORKFLOW_DIR, ...KF_ACCURACY_INPUTS };
+  const integ = await runIntegrateBothLegs(`Bench the KF L4 MonoKernel candidate overlay (MONO_CAND_OVERLAY) for ${land.target}; ` +
+    `read the "Integrator" section of ${WORKFLOW_DIR}/roles/_fragments/kf_mono.md first.`, inputs, `integrate ${name}`, 'Milestone');
+  const eng = (integ && integ.mono_engagement) || {};
+  m.e2e = integ ? kfPick(integ, ['gate', 'e2e_delta_pct', 'ref_med', 'cand_med', 'reason']) : null;
+  m.engagement = eng;
+  const ok = abDone(integ) && eng.ok === true && integAccepted(integ, pct, iso) && beatsCurTput(integ, curTput);
+  const why = ok ? '' : eng.ok !== true ? `mono_not_engaged: ${eng.reason || 'no engagement record'}`
+    : gateRejectReason(integ, pct, iso) || 'no e2e gain';
+  history.ledger.push({ direction: name, isolated_speedup: iso, e2e_delta_pct: integ ? integ.e2e_delta_pct || 0 : 0,
+    verdict: ok ? 'confirmed' : abDone(integ) ? 'dead_end' : 'incomplete', lesson: why || 'L4 MonoKernel' });
+  if (!ok) return void Object.assign(m, { status: 'rejected', reason: why.slice(0, 600) });
+  foldAccept({}, { overlay: integ.accepted_overlay || land.cand_overlay });
+  curTput = integ.e2e_throughput_tok_s;
+  bankAccepted(acceptedHeads, { short_name: name, backend: 'flydsl', kind: 'overlay', ...e2eFrom(integ), isolated: iso }, inputs.KERNEL_RESULT);
+  m.status = 'accepted';
+  log(`[kf] mono ${name}: ACCEPTED, e2e now ${curTput} tok/s (+${integ.e2e_delta_pct}%).`);
 }
 
 if (want('setup')) {
@@ -4561,16 +4566,14 @@ print(json.dumps(res))
           `--top-n ${E2E_WARM_START_TOP_N} \\\n` +
           `  --min-speedup ${E2E_WARM_START_MIN_SPEEDUP} \\\n` +
           `  --refs-dir ${shq(refsDir)} --cache-dir ${shq(cacheDir)} \\\n` +
-          // The read also leaves this run's KB address on disk, so run_e2e.py can salvage results
-          // onto the right pages if this process dies before Module B. --store/--identity-plane are
-          // only recorded (so a `both` run's salvage keeps its local mirror).
+          // The read leaves this run's KB address on disk for run_e2e.py's salvage; --store /
+          // --identity-plane are only recorded.
           `  --identity-out ${shq(KB_IDENTITY_FILE)} \\\n` +
           `  --store ${shq(E2E_KB_STORE_DIR)} --identity-plane ${E2E_KB_PLANE}`) + '\n' +
         '```',
         { phase: 'WarmStart', label: 'warm_start:resolve', schema: KB_RESOLVE_SCHEMA }) || {};
       const cands = Array.isArray(resolved.candidates) ? resolved.candidates : [];
-      // Log the ladder VERBATIM: it is the only record of which address was asked, so identity drift
-      // isn't mistaken for an empty store. `read_plane` is the plane that ANSWERED (`plane` if absent).
+      // Log the ladder VERBATIM (the only record of the address asked). `read_plane` = the plane that ANSWERED.
       KB_READ_PLANE = String(resolved.read_plane || resolved.plane || '');
       log(`[kb] e2e read: plane=${KB_READ_PLANE || '?'} tried=[${(resolved.tried || []).join(' | ')}] ` +
         `answered=${resolved.canonical_id || '?'} tier=${resolved.match_tier || '-'} ` +
@@ -4745,9 +4748,8 @@ print(json.dumps(res))
           'the log first.',
           `warm_start:validate:${c.session_id || 'cand'}`);
 
-        // ONE repair attempt, only when the server produced no number: the tuner classifies the
-        // launch failure (a stale record vs a conflict with this baseline), adapts the minimum, and
-        // benches once more through the same accept gate.
+        // ONE repair attempt, only when the server produced no number: classify the launch failure,
+        // adapt the minimum, bench once more through the same gate.
         let repair = null;
         if (!measuredTrialOf(sweep, BASELINE_TPUT).measured &&
             !searchClosed(`[kb] repair of config ${c.session_id || '?'}`)) {
@@ -4859,10 +4861,8 @@ print(json.dumps(res))
           repair_classification: String((repair && repair.classification) || '') });
         if (accept) break;   // adopt the first that passes; the rest stay references
       }
-      // ---- Replay the stored KERNELS through the ordinary integrate gate ----
-      // Same machinery as the Milestone track (runIntegrateBothLegs, INTEGRATE_SCHEMA, the isolated
-      // A/B with parity probe, integAccepted). A candidate lives in its own overlay directory, active
-      // only on PYTHONPATH, so rejecting one is simply not adopting it.
+      // ---- Replay the stored KERNELS through the ordinary integrate gate (as the Milestone track).
+      // Each candidate is its own overlay dir on PYTHONPATH, so rejecting one is not adopting it.
       const kbKernels = [];
       const seenKernel = new Set();
       for (const c of cands) {
@@ -4894,9 +4894,8 @@ print(json.dumps(res))
         // An env/flag win is replayable only if the record names the env or flag that routed the op;
         // otherwise the A/B would compare two identical configurations.
         const hasRouting = !!(String(k.apply_env || '').trim() || String(k.apply_flags || '').trim());
-        // A kind this lane cannot rebuild from a record (e.g. `authored`, whose workspace is gone) can
-        // still be replayed from the record's built overlay; its manifest names the rebind seams, so
-        // the A/B shows whether they bind here.
+        // A kind not rebuildable from a record (e.g. `authored`) replays from the record's built overlay;
+        // the A/B shows whether its rebind seams bind here.
         const viaOverlay = !E2E_REPLAYABLE_KINDS.has(kind) && !!k.overlay_tar;
         const unreplayable =
           E2E_WARM_START_REF_ONLY ? 'read-only mode'
@@ -5248,8 +5247,7 @@ print(json.dumps(res))
     }
   }
 
-  // A resumed overlay wins; otherwise a freshly replayed KB overlay stacks on the Hyperloom underlay.
-  // Fold before Profile and ConfigSweep so every downstream measurement sees the active source stack.
+  // A resumed overlay wins, else a replayed KB overlay stacks on the Hyperloom underlay (before Profile).
   curOverlay = ST.overlay || kbSeedOverlay || curOverlay || '';
 
   if (searchClosed('Profile and Strategize') || searchWindowShort('Profile, kernel extraction and the kernel search')) {
@@ -5352,8 +5350,7 @@ print(json.dumps(res))
 }
 
 // ===========================================================================
-// Multi-GPU candidates vs this run's GPU pools (A06): judged once the envelope or the carried state
-// is read and before any dispatch, on the path each queue takes in THIS run.
+// Multi-GPU candidates vs this run's GPU pools (A06), judged before any dispatch.
 // ===========================================================================
 headQueue = deferUnplaceable(headQueue, 'head');
 kernelQueue = deferUnplaceable(kernelQueue, 'kernel');
@@ -5507,9 +5504,8 @@ if (want('tune') && TUNING_SKILLSET_ENABLED && !searchClosed('TuningSkillset') &
       // so a blind eval stays blind through both channels.
       ...(TUNING_KB_ENABLED ? KB_REF_INPUTS : {}),
       ...(TUNING_KB_ENABLED && KB_CACHE_DIR ? { KB_CACHE_DIR } : {}),
-      // The read side of the tuned-table write below (kernel store, keyed per op/backend/gfx); the
-      // role queries per op itself. Read and write must name the same PLANE; a read takes exactly
-      // one (kbResolveScript), so `both` reads `remote` with the local mirror as fallback.
+      // Read side of the tuned-table write below; read and write name the same PLANE (`both` reads
+      // `remote`, local mirror as fallback).
       ...(TUNING_KB_ENABLED && KB_DIMS && KB_DIMS.gfx ? {
         TUNED_KB_PLANE: E2E_KB_PLANE === 'both' ? 'remote' : E2E_KB_PLANE,
         TUNED_KB_STORE: E2E_KB_STORE_DIR,
@@ -5819,6 +5815,7 @@ function tuningIntegrateInputs() {
 // ===========================================================================
 // PHASE: HeadKernel — the highest-pct_gpu_time ops (GEMM / attention), optimized regardless of the
 // ===========================================================================
+if (KF_ON && KF_MONO && (want('head') || want('kernel'))) kfMonoStart();
 if (want('head') && headQueue.length && HEAD_BUDGET > 0) {
   phase('HeadKernel');
   log(`Head-kernel track: ${headQueue.length} candidate op(s), head_budget=${HEAD_BUDGET}, ${KERNEL_EXTRACT_ON ? 'prepared UT inventory' : `threshold=${HEAD_THRESHOLD_PCT}%`}.`);
@@ -5828,18 +5825,15 @@ if (want('head') && headQueue.length && HEAD_BUDGET > 0) {
     short_name: c.short_name || `${c.op_kind || 'op'}${i}`,
   }));
   if (DEEP) {
-    // ==== DEEP-MODE: global cross-kernel × cross-backend co-optimization ====
-    // One lane pool over ALL (head op × backend) lanes; a serial e2e gate overlapping co-opt; full
-    // backend roster with ceiling-aware patience + revive; per-op SHARED_KB + run-global GLOBAL_KB;
-    // budget-driven EV scheduling toward DEEP_E2E_TARGET.
+    // ==== DEEP-MODE: global cross-kernel x cross-backend co-optimization ====
+    // One lane pool over all (head op x backend) lanes, a serial e2e gate, EV scheduling to DEEP_E2E_TARGET.
     const ROOFLINE_SCHEMA = { type: 'object', additionalProperties: true, properties: { roofline_note: { type: 'string' }, target_geomean: { type: 'number' } }, required: ['roofline_note'] };
     const OKV = { type: 'object', additionalProperties: true, properties: { ok: { type: 'boolean' }, summary: { type: 'string' }, feedback_path: { type: 'string' }, addendum_path: { type: 'string' } }, required: ['ok'] };
     const HARVEST_SCHEMA = { type: 'object', additionalProperties: true, properties: { lanes: { type: 'array', items: { type: 'object', additionalProperties: true, properties: { uid: { type: 'string' }, has_state: { type: 'boolean' }, cumulative: { type: 'number' }, best_ms: { type: 'number' }, vs_live: { type: 'number' }, eval_dir: { type: 'string' }, patch: { type: 'string' } }, required: ['uid'] } } }, required: ['lanes'] };
 
-    // ---- GPU partition (N-adaptive, elastic; serial gate) ----
-    // 'main' = cards outside the serving slot (never paused); 'serve' = the serving cards, used for
-    // co-opt only in waves with no due gate. A gate wave runs the e2e A/B on the serving slot while
-    // 'main' keeps co-optimizing; with exactly TP cards 'main' is empty and the gate runs alone.
+    // ---- GPU partition (elastic; serial gate) ----
+    // 'main' = cards outside the serving slot; 'serve' = the serving cards, co-opt only in waves with no
+    // due gate (the gate's A/B runs there while 'main' keeps working).
     const servingCards = SERVING_GPU.split(',').map(s => s.trim()).filter(Boolean);
     const servingSet = new Set(servingCards);
     const dedicatedCoopt = GPU_LIST.filter(g => !servingSet.has(g));
@@ -6011,8 +6005,7 @@ if (want('head') && headQueue.length && HEAD_BUDGET > 0) {
 
     // ---- BATCHED serial e2e GATE on the serving slot (concurrent with co-opt on dedicated cards) ----
     const runGate = async (opts = {}) => {
-      // At FINALIZE, sweep ALL patched lanes (incl. isolated ~1.0) onto the cumulative overlay: the e2e
-      // gate is the arbiter, so an oracle-invisible e2e win still banks. Per-wave gates take the top 2.
+      // At FINALIZE, sweep ALL patched lanes (incl. isolated ~1.0) through the e2e gate; per-wave gates take the top 2.
       const cands = opts.final
         ? allLanes.filter(l => (l.lastEval || l.patch)).sort((a, b) => b.best - a.best)
         : allLanes.filter(l => (l.lastEval || l.patch) && l.best > 1.0).sort((a, b) => b.best - a.best).slice(0, 2);
@@ -6206,10 +6199,9 @@ if (want('head') && headQueue.length && HEAD_BUDGET > 0) {
     } catch (e) { log(`[deep] finalize partial (${(e && e.message) || e}); best banked overlay so far: e2e ${curTput} tok/s.`); }
     log(`[deep] done after ${wave} wave(s), ${e2eGateCount} gate(s). e2e ${curTput} tok/s (${(curTput / Math.max(BASELINE_TPUT, 1e-9)).toFixed(3)}× baseline; target ×${DEEP_E2E_TARGET}). per-lane vs-live: ${allLanes.map(l => l.uid + '=' + l.best.toFixed(2) + 'x').join(', ')}.`);
   } else if (FAST_MODE && GPU_LIST.length > 1) {
-    // ==== FAST-MODE PARALLEL HEAD TRACK (FAST_MODE, >1 card; else the serial branch below) ====
-    // Per-head extract + bake-off, then every (operator, direction) author job in parallel, each on ONE
-    // exclusively leased card. After a BARRIER (all cards released), integration runs SERIALLY on the
-    // serving slot {SERVING_GPU} (TP=SERVING_TP), one op at a time, so nothing disturbs the e2e A/B.
+    // ==== FAST-MODE PARALLEL HEAD TRACK (FAST_MODE, >1 card) ====
+    // Per-head extract + bake-off, then all author jobs in parallel (one leased card each); after a
+    // BARRIER, integration runs SERIALLY on the serving slot so nothing disturbs the e2e A/B.
     const ISO = makeSem(GPU_LIST);
     log(`[fast-mode] PARALLEL head track: ISO lanes={${GPU_LIST.join(',')}} (${GPU_LIST.length}); ` +
       `serving slot={${SERVING_GPU}} TP=${SERVING_TP} reserved for the serial e2e gate (hard barrier between).`);
@@ -6413,9 +6405,8 @@ if (want('head') && headQueue.length && HEAD_BUDGET > 0) {
   // AgentX heads reuse UTs prepared against the baseline, so with more than one card every head's
   const headPool = KERNEL_EXTRACT_ON && !ABLATION_ARM && !(KF_ON && !FAST_MODE && kfRegions.size) && GPU_LIST.length > 1 && heads.length ? makeSem(GPU_LIST) : null;
   const slots = (KF_ON && !FAST_MODE && kfRegions.size) ? kfSlots() : heads.map((h) => ({ h }));
-  // Serial, a multi-GPU head holds ONE group of required_gpu_count GPU_LIST cards for its bake-off and
-  // author lanes (AgentX extraction reuses the prepared UT: no GPU work); heads run one at a time, so
-  // the group is released when the next head starts.
+  // Serial: a multi-GPU head holds ONE group of required_gpu_count cards for its bake-off and author
+  // lanes, released when the next head starts.
   const headGpus = !headPool && slots.some((sl) => gpuNeed(sl.h) !== 1) ? makeSem(GPU_LIST) : null;
   let headGroup = null;
   // fn(gpu, group): group is a multi-GPU head's whole set of cards, null for a one-card job. In
@@ -6514,8 +6505,7 @@ if (want('head') && headQueue.length && HEAD_BUDGET > 0) {
         tuning_artifact: bake.tuning_artifact || '', isolated: bake.isolated_speedup,
         parity_note: bake.parity_note || 'expected_close' });
     }
-    // Author/rewrite route per planned language via the kernel layer: mode=author writes from scratch
-    // then optimizes, mode=optimize rewrites an existing impl; the oracle in ext.task_dir judges both.
+    // Per planned language: mode=author writes from scratch, mode=optimize rewrites; ext.task_dir's oracle judges.
     let plan = headAuthorPlan(h, bake.author_plan);
     // ---- B4 gate ----
     // One bounded trial for the author route (the expensive part of a head): at the deadline it
@@ -6862,8 +6852,7 @@ if (want('head') && headQueue.length && HEAD_BUDGET > 0) {
 // ===========================================================================
 // PHASE: Milestone loop — extract -> recursive kernel optimize -> overlay -> e2e gate
 // ===========================================================================
-// Floor: below MIN_KERNEL_TASKS dispatched tasks the noImprove early-stop is off (an empty plan still
-// stops). TIME_DEADLINE_HIT (set only with time_budget_s) stops new milestones, even below the floor.
+// Below MIN_KERNEL_TASKS dispatched tasks noImprove never stops the loop; TIME_DEADLINE_HIT always does.
 while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET &&
        (dispatched < MIN_KERNEL_TASKS || noImprove < 2 || (KERNEL_EXTRACT_ON && kernelQueue.length > 0))) {
   milestone++;
@@ -6918,10 +6907,8 @@ while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET &&
   dispatched += cands.length;
   log(`Milestone ${milestone}: ${cands.length} kernel candidate(s) [${cands.map(c => c.short_name).join(', ')}], dispatched ${dispatched}/${BUDGET} (floor ${MIN_KERNEL_TASKS})`);
 
-  // --- (b) PARALLEL optimize (extract + kernel layer per candidate, on distinct GPUs), then SERIAL
-  // integrate: e2e A/Bs must not overlap, and accepted overlays compound in order.
-  // With a multi-GPU candidate in the batch every task leases from ONE GPU_LIST allocator: it takes a
-  // whole group of required_gpu_count cards, each other task its own card. Without one, none is made.
+  // --- (b) PARALLEL optimize on distinct GPUs, then SERIAL integrate (A/Bs must not overlap; accepted
+  // overlays compound in order). A multi-GPU candidate makes every task lease from ONE GPU_LIST allocator.
   const milestoneGpus = cands.some((c) => gpuNeed(c) !== 1) ? makeSem(GPU_LIST) : null;
   const optimized = await parallel(cands.map((c) => async () => withGpus(milestoneGpus, c, async (g) => {
     const ext = await extractWithBaseline(
@@ -6979,9 +6966,8 @@ while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET &&
       continue;
     }
     const { ext, kl } = o;
-    // A lane that threw (agent timeout or API fault, a GPU held by abandoned work) measured nothing
-    // about the kernel. Retry it once, behind the untried prepared UTs: otherwise the queue empties and
-    // the run enters Finalize with most of its budget unused (GEAK #606).
+    // A lane that threw measured nothing about the kernel: retry it once, behind the untried prepared
+    // UTs, so the run does not enter Finalize with budget unused (GEAK #606).
     if (KERNEL_EXTRACT_ON && kl && kl.ran === false && !c.lane_retried) {
       laneRetry.push({ ...c, lane_retried: true });
       log(`  ${c.short_name}: kernel lane errored (${String(kl.note || '').slice(0, 160)}); re-queued for one retry.`);
@@ -7100,6 +7086,7 @@ while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET &&
 // ===========================================================================
 // PHASE: Finalize + Report + Validate  (gated)
 // ===========================================================================
+if (KF_ON && KF_MONO) await kfMonoLand();
 let allAccepted = acceptedHeads.concat(acceptedKernels);
 let finalize = null, report = null, validation = null;
 let finalTput = curTput, finalSpeedup = BASELINE_TPUT ? curTput / BASELINE_TPUT : 1.0;
@@ -7264,9 +7251,8 @@ if (allAccepted.length) {
     integrity: { checkpoint_assets: [] },
   });
 }
-// The reserve boundary abandons a search agent's promise, not the agent, so detached search work may
-// still hold GPUs. Finalize and Validate each start with run_reaper.py (selects by this run's marker,
-// not by name), bounded on its own clock; a failed fence is non-fatal.
+// Abandoned search agents may still hold GPUs: Finalize and Validate start with run_reaper.py (this
+// run's marker), bounded on its own clock; non-fatal.
 const RUN_REAPER = `${WORKFLOW_DIR}/scripts/run_reaper.py`;
 const FENCE_TIMEOUT_MS = 10 * 60000;
 const FENCE_SCHEMA = obj({ ok: { type: 'boolean' }, stage: { type: 'string' }, stopped: arrObj,
@@ -7360,9 +7346,8 @@ if (want('final')) {
     }),
     { phase: 'Report', label: 'architect:report', schema: REPORT_SCHEMA });
 
-  // Validate is sized into FINAL_RESERVE_MS and not time-gated (skips only per agentxValidateSkip);
-  // if a hard kill lands mid-bench, Report's files and run_e2e.py's fallback
-  // (director_e2e_validation.json, then the best overlay's integrate_result.json) still carry a win.
+  // Validate is sized into FINAL_RESERVE_MS (skips only per agentxValidateSkip); a hard kill mid-bench
+  // still leaves Report's files and run_e2e.py's fallbacks.
   phase('Validate');
   validateSkip = agentxValidateSkip(adoptedNothing, remainingMs());
   if (validateSkip === 'final_is_baseline') {
@@ -7403,9 +7388,7 @@ if (want('final')) {
     log("Validate gave no number: returning no final or speedup, so run_e2e.py reports the accepted A/B's own pair.");
   }
 
-  // --- FINAL experience reconciliation (post-gate) ----
-  // Cards written as "pending" before the Finalize-gate (Fix C) and Validate confirmed them get the
-  // verified post-Validate numbers here, in one re-curate.
+  // --- FINAL experience reconciliation: "pending" cards get the verified post-Validate numbers.
   if (allAccepted.length && E2E_LEARNED_KB_ENABLED) {
     const verifiedTput = validatedOk ? validation.director_verified_throughput_tok_s : finalTput;
     await safeAgent(
@@ -7606,10 +7589,8 @@ const wfReturn = {
   state: carryState,
 };
 
-// ---- Canonical handoff to run_e2e.py ----
-// The return value may never reach the transcript (the Workflow can run as a background task) and
-// the script has no fs, so an agent persists `wfReturn` to <eval_dir>/workflow_return.json, which
-// run_e2e.py reads first. Best-effort: on failure run_e2e.py recovers from disk.
+// ---- Canonical handoff to run_e2e.py: an agent persists `wfReturn` to <eval_dir>/workflow_return.json
+// (the return may never reach the transcript). Best-effort: run_e2e.py recovers from disk.
 if (EVAL_DIR) {
   try {
     const json = JSON.stringify(wfReturn, null, 2);
@@ -7631,8 +7612,7 @@ if (EVAL_DIR) {
 // ===========================================================================
 // MODULE B — record this run in the deployment knowledge base.
 // ===========================================================================
-// The Director's verdict, not the raw ratio, decides a real win (a low base-leg outlier can lift a
-// no-win above 1.0); `startsWith` also catches the `..._no_number_used_carried_ab` spelling.
+// The Director's verdict decides a real win, not the raw ratio; `startsWith` catches `..._carried_ab`.
 const kbNoWinVerdict = ['validated_no_win', 'recovered_no_gain']
   .some((s) => String(wfReturn.validation_status || '').startsWith(s));
 if (E2E_WARM_START_ON && KB_DIMS && KB_DIMS.gfx && want('final') && EVAL_DIR &&

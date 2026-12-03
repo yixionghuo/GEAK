@@ -495,6 +495,55 @@ ok(/const HEAD_MULTI_MIN_PCT = /.test(src) && /kf_stack_on_head/.test(src) &&
   /function speedupNeedsReview\(pct_gpu_time, isolated, integ, upperPct\)/.test(src),
   'rule knobs: head_multi_min_pct (default 5), kf_stack_on_head (default on); the review reads the analysis upper bound');
 
+console.log('\n## E3. L4 MonoKernel hand-off (kf_mono_mode): pack, freeze, layer_author, analyze, apply, A/B');
+const mo = run('on_mono'), moK = kfOf(mo).mono || {};
+const monoLanes = (r) => r.lanes.filter((l) => /kf_mono_lane\.js$|layer_author\.js$/.test(l.script));
+const mlab = (r) => labels(r).filter((l) => / kf_mono:|kf_c7/.test(l));
+const prepA = mo.lanes.find((l) => l.step === 'prep') || {}, la = mo.lanes.find((l) => l.script.endsWith('layer_author.js')) || {};
+ok(same(mlab(mo).slice(0, 7), ['Handoff kf_mono:handoff', 'Freeze kf_mono:freeze', 'Verify kf_mono:verify',
+  'Analyze kf_mono:analyze', 'Apply kf_mono:apply', 'integrate kf_c7', 'overlay-check kf_c7']) &&
+  same(monoLanes(mo).map((l) => `${l.script.split('/').pop()}:${l.step || ''}`),
+    ['kf_mono_lane.js:prep', 'layer_author.js:', 'kf_mono_lane.js:land']),
+  'mono: prep (handoff, freeze, verify) -> layer_author.js -> land (analyze, apply) -> the e2e A/B and the overlay check');
+ok(same(prepA.candidates.map((c) => c.id), ['c7']) && prepA.conc === 16 && prepA.tp_group === '0+1' && prepA.freeze === true &&
+  promptOf(mo, 'Handoff kf_mono:handoff').includes('handoff --candidates') &&
+  promptOf(mo, 'Handoff kf_mono:handoff').includes('--downstream-check') &&
+  promptOf(mo, 'fusion_analyst:analyze').includes('MONO_HANDOFF') &&
+  promptOf(mo, 'Freeze kf_mono:freeze').includes('roles/_fragments/kf_mono.md') &&
+  promptOf(mo, 'Freeze kf_mono:freeze').includes('TASK_DIR=/tmp/kf_mock/eval/kernel_fusion/mono/layers/dense_tp2'),
+  'mono: only the L4 candidates (with their mono object) are packed; the analyst and the freezer read kf_mono.md');
+ok(la.task_dir === `${EV}/kernel_fusion/mono/layers/dense_tp2` && la.gpu_ids === '0+1' && la.nested === true &&
+  la.route === 'direct' && la.budget === 0 && la.direct_minutes === 90 && la.mode === 'author',
+  'mono: layer_author.js runs nested (direct, budget 0) on the frozen task and the serving TP group; kf_mono_args forwarded');
+const ip = promptOf(mo, 'integrate kf_c7');
+ok(ip.includes(`MONO_CAND_OVERLAY: ${EV}/kernel_fusion/mono/cand_overlay`) && ip.includes('kf_mono.py engagement --tp 2') &&
+  ip.includes('"op_kind":"fusion"') && ip.includes('"target_callable":"sglang.srt.models.llama:LlamaDecoderLayer"') &&
+  promptOf(mo, 'Apply kf_mono:apply').includes('--base-overlay'),
+  'mono: the integrator benches the prebuilt candidate overlay and runs the engagement check');
+ok(moK.status === 'accepted' && moK.engagement.ok === true && moK.analysis.verdict === 'apply' &&
+  (mo.result.accepted_heads || []).some((a) => a.name === 'kf_c7' && a.op_kind === 'fusion' && a.winner_kind === 'overlay') &&
+  mo.logs.some((l) => l.includes('[kf] mono kf_c7: ACCEPTED')),
+  'mono: an engaged, faster hand-back is banked like a fusion region and recorded in kernel_fusion.mono');
+const mne = run('on_mono_noengage'), mneK = kfOf(mne).mono || {};
+ok(mneK.status === 'rejected' && /^mono_not_engaged: rank 1 refused/.test(mneK.reason) &&
+  !(mne.result.accepted_heads || []).some((a) => a.name === 'kf_c7'),
+  'mono: a server that never took the MonoKernel path is rejected whatever its throughput');
+const mx = run('on_mono_monoext'), mc = run('on_mono_monoconc'), mh = run('on_mono_monohb'), mf = run('on_mono_layerfail');
+ok((kfOf(mx).mono || {}).status === 'awaiting_handback' && same(mlab(mx), ['Handoff kf_mono:handoff']) &&
+  !mx.lanes.some((l) => l.script.endsWith('layer_author.js')),
+  'mono: kf_mono_runner=external stops after the pack (no freeze, no layer_author) and says how to hand back');
+ok((kfOf(mc).mono || {}).status === 'skipped' && !mlab(mc).length && !monoLanes(mc).length &&
+  !promptOf(mc, 'fusion_analyst:analyze').includes('MONO_HANDOFF'),
+  'mono: above kf_mono_max_conc nothing is handed off and the analyst is not asked');
+ok((kfOf(mh).mono || {}).status === 'accepted' && same(mlab(mh).slice(0, 3), ['Handoff kf_mono:handoff', 'Analyze kf_mono:analyze',
+  'Apply kf_mono:apply']) && promptOf(mh, 'Analyze kf_mono:analyze').includes('--handback \'/data/mono_handback\'') &&
+  !promptOf(mh, 'Analyze kf_mono:analyze').includes('--mono-check'),
+  'mono: kf_mono_handback skips freeze and layer_author and lands the given hand-back');
+ok((kfOf(mf).mono || {}).status === 'layer_failed' && !mlab(mf).some((l) => /Analyze|integrate/.test(l)),
+  'mono: a layer_author run without a checked hand-back stops before analyze');
+ok(!('mono' in kfOf(on)) && !monoLanes(on).length && !mlab(on).length && !promptOf(on, 'fusion_analyst:analyze').includes('MONO_HANDOFF'),
+  'mono: off by default (kernel_fusion on, kf_mono_mode unset) leaves no trace');
+
 console.log(failures === 0 ? '\nPASS: KernelFusion runs inside GEAK\'s own stages; off, it leaves no trace.'
   : `\n${failures} check(s) FAILED`);
 process.exit(failures === 0 ? 0 : 1);

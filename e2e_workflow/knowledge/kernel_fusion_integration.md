@@ -52,7 +52,25 @@ With `kf_mega_mode=true` the lane is `kernel_lane.js` mode=mega on the region UT
 scored candidate above 1.03x is offered as `mega_provisional` (marked in the slot, ledger and report) and lands only
 through the hand-back check and the e2e A/B.
 Needing more GPUs than the run has → `unprepared` with `mega_needs_<N>_gpus`. L4 MonoKernel is ranked but never
-prepared or routed (`kf_unsupported_patterns`).
+prepared or routed as a region (`kf_unsupported_patterns`); it has its own path below.
+
+**L4 MonoKernel** (`kf_mono_mode=true`, `roles/_fragments/kf_mono.md`): when the run's concurrency is at most
+`kf_mono_max_conc` (16), the analyst gets `MONO_HANDOFF` and gives each L4 candidate a `mono` object (live decoder
+layer class, indices, TP, workload cases). Before HeadKernel, `kf_mono_lane.js` (nested) step=prep runs
+`scripts/kf_mono.py handoff`: the best L4 candidate whose `est_gain_pct_expected` is at least `kf_mono_min_gain_pct`
+(5) and above its single-kernel route becomes a KF L4 info pack (`meta.json`, `kernels/requested_kernel.json`,
+checked by the MonoKernel side's own `freeze_plan.py from-kf`); a freezer agent freezes the layer task from it and an
+independent verifier runs `verify_freeze.py`. In the background, `kernel_workflow/layer/layer_author.js` (nested,
+direct route, no Optimize; `kf_mono_args` = its args) builds and checks the hand-back on the last TP cards of
+`gpu_ids`. Before Finalize, step=land runs `kf_mono.py analyze` (files and hashes vs `handback.json`, `ut_result.json`
+PASS on this `kernel_src/`, speedup > 1, adapter = a subclass of the pack's layer class, framework / version / TP,
+coverage of the pack's cases by `support.json`, notes) and `kf_mono.py apply` (the current overlay + `geak_mono/<kind>/`
++ one rebind of the layer class to a loader that runs `init.py prepare(ctx)` and falls back to the native class on any
+error). The integrator A/Bs that prebuilt overlay with the run's accuracy gate and `kf_mono.py engagement` on the
+candidate server log (every TP rank `[mk_guard] engaged`, or the loader's `bound` line); not engaged = rejected.
+A win is banked in `accepted_heads` (`op_kind: "fusion"`, `kind: "overlay"`). `kf_mono_runner=external` stops after
+the pack (`awaiting_handback`: hand the pack over and rerun with `kf_mono_handback=<dir>`, which skips freeze and
+`layer_author.js`). Everything is recorded in `kernel_fusion.mono`.
 
 ```
 GEAK  Setup ─► Profile ─────────────► Strategize ─────────────► ConfigSweep ─► Tuning ─► HeadKernel ───────────────────► Milestone loop ─────────────────► Finalize-gate ─► Finalize ─► Validate
@@ -91,6 +109,9 @@ e2e_workflow/knowledge/kernel_fusion_skills/       fusion-analysis (+ scripts/kf
 e2e_workflow/scripts/mp_harness.py                 multi-rank harness for L3 MegaKernel UTs (CPU self-test: tests/test_mp_harness.py)
 e2e_workflow/scripts/fusion_handback.py            assembles and checks a region lane's hand-back
 e2e_workflow/scripts/fusion_overlay_check.py       on-disk check of an accepted region overlay
+e2e_workflow/kf_mono_lane.js                       L4 MonoKernel hand-off steps (prep: pack/freeze/verify; land: analyze/apply)
+e2e_workflow/scripts/kf_mono.py                    handoff | analyze | apply | engagement (CPU tests: tests/test_kf_mono.py)
+e2e_workflow/roles/_fragments/kf_mono.md           L4 briefs: analyst `mono` object, freezer, verifier, integrator
 interface/kernel_fusion_args.py                    switch and knobs -> workflow args (the only KF code run_e2e.py calls)
 ```
 

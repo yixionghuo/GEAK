@@ -28,8 +28,18 @@ _KNOBS = {
     # an L3 MegaKernel region's lane runs kernel_lane.js mode=mega on its region UT; kf_mega_args adds its args
     "mega_mode": ("GEAK_KF_MEGA_MODE", "kf_mega_mode"),
     "mega_args": ("GEAK_KF_MEGA_ARGS", "kf_mega_args"),
+    # L4: at concurrency <= mono_max_conc one decoder layer kind is handed to the MonoKernel side
+    # (e2e_workflow/roles/_fragments/kf_mono.md); mono_args are layer_author.js args, mono_handback lands a finished one
+    "mono_mode": ("GEAK_KF_MONO_MODE", "kf_mono_mode"),
+    "mono_max_conc": ("GEAK_KF_MONO_MAX_CONC", "kf_mono_max_conc"),
+    "mono_min_gain_pct": ("GEAK_KF_MONO_MIN_GAIN_PCT", "kf_mono_min_gain_pct"),
+    "mono_runner": ("GEAK_KF_MONO_RUNNER", "kf_mono_runner"),
+    "mono_handback": ("GEAK_KF_MONO_HANDBACK", "kf_mono_handback"),
+    "mono_args": ("GEAK_KF_MONO_ARGS", "kf_mono_args"),
+    "mono_framework_version": ("GEAK_KF_MONO_FRAMEWORK_VERSION", "kf_mono_framework_version"),
+    "mono_prune_cache": ("GEAK_KF_MONO_PRUNE_CACHE", "kf_mono_prune_cache"),
 }
-_PATH_ARGS = ("kf_prompt", "kf_trace_dir", "kf_workload_summary", "kf_topk_json")
+_PATH_ARGS = ("kf_prompt", "kf_trace_dir", "kf_workload_summary", "kf_topk_json", "kf_mono_handback")
 
 
 def _truthy(v: Any) -> bool:
@@ -62,7 +72,7 @@ CAND_KEYS = ("id", "rank", "level", "region", "kernels", "phases", "occurrences"
              "launches_before", "launches_after", "region_pct_device_time", "est_gain_pct_expected", "difficulty",
              "bitwise_exact", "exclusive_with", "language", "fallback", "fused_design", "single_kernel_gain_pct_expected",
              "route", "gain_basis", "mega", "required_gpu_count", "comm", "est_gain_pct_lower", "est_gain_pct_upper", "shared_gain_pct", "fusion_only_gain_pct", "per_m_route",
-             "composes_with", "step_deltas")
+             "composes_with", "step_deltas", "mono")
 HOTSPOT_KEYS = ("kernel", "pct_gpu_time", "single_kernel_gain_pct_expected", "single_kernel_gain_pct_lower",
                 "single_kernel_gain_pct_upper", "basis")
 
@@ -91,6 +101,10 @@ def validate(args: dict) -> list[str]:
         for p in str(args.get(k) or "").split(","):
             if p and not Path(p).exists():
                 probs.append(f"{k} does not exist: {p}")
+    if str(args.get("kf_mono_runner") or "layer_author") not in ("layer_author", "external"):
+        probs.append(f"kf_mono_runner must be layer_author or external: {args['kf_mono_runner']}")
+    if not isinstance(args.get("kf_mono_args", {}), dict):
+        probs.append("kf_mono_args must be a JSON object of layer_author.js args")
     if args.get("kf_topk_json") and Path(args["kf_topk_json"]).exists() and not (args.get("kf_topk") or {}).get("candidates"):
         probs.append(f"kf_topk_json has no candidates: {args['kf_topk_json']}")
     return probs
@@ -107,6 +121,15 @@ def build_args(cfg: dict) -> dict:
         a["kf_mega_args"] = json.loads(a["kf_mega_args"]) if a["kf_mega_args"].strip() else {}
     if "kf_mega_mode" in a:
         a["kf_mega_mode"] = "true" if _truthy(a["kf_mega_mode"]) else "false"
+    if isinstance(a.get("kf_mono_args"), str):
+        a["kf_mono_args"] = json.loads(a["kf_mono_args"]) if a["kf_mono_args"].strip() else {}
+    if "kf_mono_mode" in a:
+        a["kf_mono_mode"] = "true" if _truthy(a["kf_mono_mode"]) else "false"
+    for k in ("kf_mono_max_conc", "kf_mono_min_gain_pct"):
+        if k in a:
+            a[k] = float(a[k]) if k.endswith("pct") else int(a[k])
+    if a.get("kf_mono_prune_cache"):
+        a["kf_mono_prune_cache"] = str(Path(a["kf_mono_prune_cache"]).expanduser().resolve())
     ms = str(a.get("kf_mega_skill") or "")
     if ms and "://" not in ms:
         a["kf_mega_skill"] = str(Path(ms).expanduser().resolve())

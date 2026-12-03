@@ -104,8 +104,10 @@ function singleGpu(name, phase = 'extract') {
   const MAIN_ARGS_SHA256 = '8bb90bb6f82a13e020fd4bdf651360ed262dbd57fa76cfba95653f5f1d921809';
   if (process.env.PRINT_DIGESTS && MAIN) console.log(`    main args: ${sha(argsRead(MAIN.src))}`);
   // Arguments added after main, each by a feature that never reaches the AgentX extractor: `mode` selects the
-  // mode=layer pass-through (DESIGN_nested_layer.md §2.3), which returns before any extractor code runs.
-  const ADDED_SINCE_MAIN = ['mode'];
+  // mode=layer pass-through (DESIGN_nested_layer.md §2.3), which returns before any extractor code runs; kf_mono_*
+  // drive the KernelFusion L4 MonoKernel hand-off (roles/_fragments/kf_mono.md), which runs after the extractor.
+  const ADDED_SINCE_MAIN = ['mode', 'kf_mono_args', 'kf_mono_framework_version', 'kf_mono_handback', 'kf_mono_max_conc',
+    'kf_mono_min_gain_pct', 'kf_mono_mode', 'kf_mono_prune_cache', 'kf_mono_runner'];
   const argsNow = argsRead(src);
   ok(ADDED_SINCE_MAIN.every((k) => argsNow.includes(k)) && (!MAIN || ADDED_SINCE_MAIN.every((k) => !argsRead(MAIN.src).includes(k))),
      'the arguments added since main are read (and main did not read them)', ADDED_SINCE_MAIN);

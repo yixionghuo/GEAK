@@ -205,3 +205,30 @@ def test_the_mega_mode_switch_and_its_args_are_forwarded(monkeypatch):
     monkeypatch.setenv("GEAK_KF_MEGA_ARGS", '{"mega_time_budget_s": 86400}')
     a = kfa.workflow_args({"kernel_fusion": True})
     assert a["kf_mega_mode"] == "true" and a["kf_mega_args"] == {"mega_time_budget_s": 86400}
+
+
+def test_the_l4_mono_switch_and_its_knobs_are_forwarded(tmp_path, monkeypatch):
+    a = kfa.workflow_args({"kernel_fusion": True})
+    assert not [k for k in a if k.startswith("kf_mono")]                                     # default: off, nothing sent
+    hb = tmp_path / "handback"
+    hb.mkdir()
+    a = kfa.workflow_args({"kernel_fusion": {"mono_mode": True, "mono_max_conc": "8", "mono_min_gain_pct": "3",
+                                             "mono_args": {"direct_minutes": 90}, "mono_handback": str(hb)}})
+    assert (a["kf_mono_mode"], a["kf_mono_max_conc"], a["kf_mono_min_gain_pct"]) == ("true", 8, 3.0)
+    assert a["kf_mono_args"] == {"direct_minutes": 90} and a["kf_mono_handback"] == str(hb.resolve())
+    assert "kf_config_errors" not in a
+    monkeypatch.setenv("GEAK_KF_MONO_MODE", "1")
+    monkeypatch.setenv("GEAK_KF_MONO_RUNNER", "external")
+    monkeypatch.setenv("GEAK_KF_MONO_ARGS", '{"route": "direct"}')
+    a = kfa.workflow_args({"kernel_fusion": True})
+    assert (a["kf_mono_mode"], a["kf_mono_runner"], a["kf_mono_args"]) == ("true", "external", {"route": "direct"})
+    monkeypatch.setenv("GEAK_KF_MONO_RUNNER", "somewhere")
+    monkeypatch.setenv("GEAK_KF_MONO_HANDBACK", str(tmp_path / "nope"))
+    errs = kfa.workflow_args({"kernel_fusion": True})["kf_config_errors"]
+    assert "kf_mono_runner must be" in errs and "kf_mono_handback does not exist" in errs
+
+
+def test_a_given_topk_keeps_the_l4_mono_object(tmp_path):
+    mono = {"layer_class": "sglang.srt.models.llama:LlamaDecoderLayer", "layer_indices": [1, 2], "tp": 2}
+    c = _topk(tmp_path, {"candidates": [{"id": "l4", "level": "L4", "mono": mono}], "recommended": []})["kf_topk"]["candidates"][0]
+    assert c["mono"] == mono

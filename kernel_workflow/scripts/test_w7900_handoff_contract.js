@@ -172,12 +172,16 @@ const resolvePeaks = (gfx, product) => JSON.parse(execFileSync('python3',
   ok(lane.expected_gfx === 'gfx1100' && lane.expected_target === 'w7900', 'laneArgs forwards the W7900 identity');
   ok(!('profile' in lane), 'an E2E lane is not asked to profile', JSON.stringify(lane.profile));
   const allSites = E2E.split('\n').filter((l) => /(^|[^.\w])workflow\(/.test(l) && !/^\s*\/\//.test(l));
-  // The one non-lane nesting: the mode=layer pass-through calls layer/layer_author.js with the shared layerModeArgs
-  // (DESIGN_nested_layer.md §2.3); it opens no kernel lane, so laneArgs() does not apply to it.
+  // The non-lane nestings: layer/layer_author.js with the shared layerModeArgs, from the mode=layer pass-through
+  // (DESIGN_nested_layer.md §2.3) and from the KF L4 MonoKernel hand-off, and that hand-off's own kf_mono_lane.js
+  // (agent steps only); none opens a kernel lane, so laneArgs() does not apply to them.
   const layerSites = allSites.filter((l) => l.includes('/layer/layer_author.js'));
-  ok(layerSites.length === 1 && /workflow\(\{ scriptPath: `\$\{KERNEL_WF_DIR\}\/layer\/layer_author\.js` \}, layerArgs\)/.test(layerSites[0]),
-    'the one layer_author workflow() call (mode=layer) takes layerArgs', layerSites.join(' | '));
-  const sites = allSites.filter((l) => !layerSites.includes(l));
+  ok(layerSites.length === 2 && /workflow\(\{ scriptPath: `\$\{KERNEL_WF_DIR\}\/layer\/layer_author\.js` \}, layerArgs\)/.test(layerSites[0]) &&
+    /workflow\(\{ scriptPath: `\$\{KERNEL_WF_DIR\}\/layer\/layer_author\.js` \}, layerModeArgs\(\{$/.test(layerSites[1]),
+    'the layer_author workflow() calls (mode=layer, KF L4 MonoKernel) take layerModeArgs', layerSites.join(' | '));
+  const monoSites = allSites.filter((l) => /workflow\(KF_MONO_LANE, \{/.test(l));
+  ok(monoSites.length === 2, 'the KF L4 MonoKernel hand-off nests kf_mono_lane.js twice (prep, land)', monoSites.join(' | '));
+  const sites = allSites.filter((l) => !layerSites.includes(l) && !monoSites.includes(l));
   ok(sites.length === 4 && sites.every((l) => l.includes('laneArgs(')),
     'every kernel-lane workflow() call in e2e_workflow.js goes through laneArgs()', sites.join(' | '));
 

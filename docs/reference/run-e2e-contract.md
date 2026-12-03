@@ -139,6 +139,14 @@ on without KF. Fast and deep mode skip KF (`status: skipped`).
 | `mega_skill` | `GEAK_KF_MEGA_SKILL` | `kf_mega_skill` | `.../co-optimization/MEGA_SKILL_LINK.md` (placeholder) | file (resolved) or address a lane reads first for an L3 MegaKernel |
 | `mega_mode` | `GEAK_KF_MEGA_MODE` | `kf_mega_mode` | `false` | an L3 MegaKernel lane is `kernel_lane.js` mode=mega on its region UT (`region_ut`) instead of following `mega_skill` |
 | `mega_args` | `GEAK_KF_MEGA_ARGS` | `kf_mega_args` | `{}` | JSON object of mode=mega args (only `mega_*` keys pass, e.g. `mega_candidate_timeout_s`); `mega_time_budget_s` is capped to the AgentX search window minus one A/B |
+| `mono_mode` | `GEAK_KF_MONO_MODE` | `kf_mono_mode` | `false` | hand one decoder layer kind (L4) to the MonoKernel side at low concurrency (`e2e_workflow/roles/_fragments/kf_mono.md`) |
+| `mono_max_conc` | `GEAK_KF_MONO_MAX_CONC` | `kf_mono_max_conc` | `16` | highest concurrency at which the L4 hand-off is considered |
+| `mono_min_gain_pct` | `GEAK_KF_MONO_MIN_GAIN_PCT` | `kf_mono_min_gain_pct` | `5` | lowest expected e2e gain (%) of a handed-off layer |
+| `mono_runner` | `GEAK_KF_MONO_RUNNER` | `kf_mono_runner` | `layer_author` | `layer_author`: the run builds it (`kernel_workflow/layer/layer_author.js`, nested); `external`: stop after the pack |
+| `mono_handback` | `GEAK_KF_MONO_HANDBACK` | `kf_mono_handback` | — | a finished MonoKernel hand-back dir: analyzed, applied and A/B'd (no freeze, no build) |
+| `mono_args` | `GEAK_KF_MONO_ARGS` | `kf_mono_args` | `{}` | JSON object of `layer_author.js` args (its mode=layer forward set, e.g. `direct_minutes`) |
+| `mono_framework_version` | `GEAK_KF_MONO_FRAMEWORK_VERSION` | `kf_mono_framework_version` | — | served framework version, compared with the hand-back's `support.json` |
+| `mono_prune_cache` | `GEAK_KF_MONO_PRUNE_CACHE` | `kf_mono_prune_cache` | `<eval_dir>/kernel_fusion/mono/prune_cache` | the layer freezer's pruned-checkpoint cache (`MK_PRUNE_CACHE`) |
 | `single_speedup_prior` | `GEAK_KF_SINGLE_SPEEDUP_PRIOR` | `kf_single_speedup_prior` | `1.2` | assumed speedup of an unestimated single kernel (Amdahl ceiling of its share), so heads and regions order in one unit |
 
 ### TraceLens prior autodiscovery

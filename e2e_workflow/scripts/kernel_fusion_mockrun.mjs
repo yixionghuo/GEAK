@@ -44,7 +44,13 @@ const C5 = { id: 'c5', rank: 6, level: 'L3', region: 'row-parallel GEMM + all-re
   comm: ['all_reduce'], kernels: ['gemm_ar_kernel', 'cross_device_reduce_kernel'], seam: { target_callable: 'pkg.tp:Row.forward' },
   region_pct_device_time: 8, est_gain_pct_expected: 4, phases: ['DECODE'] };
 const C6 = { ...C5, id: 'c6', required_gpu_count: 4, est_gain_pct_expected: 5, seam: { target_callable: 'pkg.moe:Mega.forward' } };
-const REGIONS = [...(HEAD ? [...CANDS, C4] : CANDS), ...(MEGA ? [C5, C6] : [])].map((c) => (ROUTE && c.id === 'c1'
+const MONO = scenario.includes('mono');
+const C7 = { id: 'c7', rank: 7, level: 'L4', region: 'whole decoder layer', kernels: ['rms_norm_kernel', 'gemm_kernel'],
+  seam: { target_callable: 'sglang.srt.models.llama:LlamaDecoderLayer' }, region_pct_device_time: 70, est_gain_pct_expected: 12,
+  single_kernel_gain_pct_expected: 3, route: 'fusion', mono: { layer_class: 'sglang.srt.models.llama:LlamaDecoderLayer',
+    layer_kind: 'dense', layer_indices: [1, 2, 3], representative_index: 1, tp: 2,
+    cases: [{ step_type: 'decode', width: 16, context: 2048, weight: 1 }] } };
+const REGIONS = [...(HEAD ? [...CANDS, C4] : CANDS), ...(MEGA ? [C5, C6] : []), ...(MONO ? [C7] : [])].map((c) => (ROUTE && c.id === 'c1'
   ? { ...c, route: 'single_kernel', single_kernel_gain_pct_expected: 3.5 }
   : scenario.includes('kfhigh') && c.id === 'c2' ? { ...c, est_gain_pct_expected: 9 } : c));
 const ext = (id) => ({ short_name: id, editable: true, task_dir: `${EV}/tasks/${id}`, unittest_smoke: 'pass',
@@ -152,6 +158,22 @@ const answers = {
   'integrate kf_c1': () => fusedInteg('kf_c1', 1, { e2e_throughput_tok_s: HEAD ? 108 : 101 }),
   'overlay-check kf_c1': () => ({ ok: true, problems: [], manifest_sha256: 'c'.repeat(64), files: 4 }),
 };
+const MONO_DIR = `${EV}/kernel_fusion/mono`, MONO_HB = scenario.includes('monohb') ? '/data/mono_handback' : `${EV}/kernel_fusion/mono/handback`;
+Object.assign(answers, {
+  'Handoff kf_mono:handoff': () => ({ ok: true, status: 'packed', reason: '', pick: 'c7', pack_dir: `${MONO_DIR}/handoff/pack`,
+    layer_kind: 'dense', layer_class: C7.mono.layer_class, tp: 2, decode_share: 1, est_gain_pct: 12, problems: [] }),
+  'Freeze kf_mono:freeze': () => ({ ok: true, task_dir: `${MONO_DIR}/layers/dense_tp2`, status: 'frozen', required_gpu_count: 2,
+    excluded_step_types: [] }),
+  'Verify kf_mono:verify': () => ({ ok: true, report: `${MONO_DIR}/verify/dense_tp2.json` }),
+  'Analyze kf_mono:analyze': () => ({ ok: true, apply: true, verdict: 'apply', problems: [], warnings: [], speedup_vs_native: 1.4,
+    covered_weight_share: 1, est_e2e_gain_pct: 12, bind: { target: C7.mono.layer_class }, tp: 2 }),
+  'Apply kf_mono:apply': () => ({ ok: true, overlay: `${MONO_DIR}/cand_overlay`, rebind: { target: C7.mono.layer_class },
+    engagement: 'mk_guard', problems: [] }),
+  'integrate kf_c7': () => fusedInteg('kf_c7', 9, { e2e_throughput_tok_s: 140, accepted_overlay: `${MONO_DIR}/cand_overlay`,
+    mono_engagement: scenario.includes('noengage') ? { ok: false, reason: 'rank 1 refused: width 16 > 8' }
+      : { ok: true, verdict: 'engaged', ranks: [0, 1] } }),
+  'overlay-check kf_c7': () => ({ ok: true, problems: [], manifest_sha256: '7'.repeat(64), files: 9 }),
+});
 for (const n of ['mk_norm', 'mk_gemm', 'kf_c2', 'kf_c4', 'k_x']) answers[`extract ${n}`] = () => ext(n);
 for (const [n, pct] of [['kf_c1', 4], ['kf_c2', 6], ['kf_c4', 22], ['kf_c5', 8]]) {
   answers[`kernel_extractor:prepare ${n}`] = () => prepared(n, [[n, pct, 'fusion']]);
@@ -177,8 +199,20 @@ const backend = {
   },
 };
 const rt = createRuntime({ backend, concurrency: 16, schemaRetries: 0, log: (m) => { logs.push(String(m)); } });
+const compile = async (file) => new (Object.getPrototypeOf(async function () {}).constructor)('agent', 'parallel', 'pipeline',
+  'phase', 'log', 'workflow', 'args', 'budget', (await readFile(file, 'utf8')).replace(/^\uFEFF/, '')
+    .replace(/^[ \t]*export\s+(?=(const|let|var|function|class|async|default)\b)/gm, ''));
+const nestedNo = async () => { throw new Error('a nested workflow cannot call workflow()'); };
 const workflow = async (ref, wfArgs) => {
   lanes.push({ script: (ref && ref.scriptPath) || '', ...wfArgs });
+  const sp = String((ref && ref.scriptPath) || '');
+  if (sp.endsWith('/kf_mono_lane.js')) {
+    return (await compile(sp))(rt.agent, rt.parallel, rt.pipeline, rt.phase, rt.log, nestedNo, wfArgs, rt.budget);
+  }
+  if (sp.endsWith('/layer/layer_author.js')) {
+    return scenario.includes('layerfail') ? { status: 'handback_failed', reason: 'handback.py check: support.json tp' }
+      : { status: 'delivered', layer_kind: 'dense', handback: { status: 'ok', dir: MONO_HB, required_gpu_count: 2 } };
+  }
   const short = String(wfArgs.kernel_path || '').split('/').pop();
   const iso = { kf_c1: 1.4, kf_c2: 1.3, kf_c4: 1.5 }[short] || 1.1;
   return { eval_dir: `${EV}/kernels/_exp/${short}`, final_patch: `${EV}/kernels/_exp/${short}/final_patch.diff`,
@@ -208,6 +242,10 @@ const args = {
   ...(scenario.includes('budget1') ? { head_budget: 1 } : {}),
   ...(scenario.includes('rule') ? {} : { head_multi_min_pct: 0, kf_stack_on_head: 'false' }),
   ...(scenario.includes('levels') ? { kf_implementable_levels: 'L1,L2' } : {}),
+  ...(MONO ? { kf_mono_mode: 'true', tp: 2, kf_mono_args: { direct_minutes: 90, budget: 0 } } : {}),
+  ...(scenario.includes('monoconc') ? { conc: 32 } : {}),
+  ...(scenario.includes('monoext') ? { kf_mono_runner: 'external' } : {}),
+  ...(scenario.includes('monohb') ? { kf_mono_handback: '/data/mono_handback' } : {}),
   ...(scenario.includes('megamode') ? { kf_mega_mode: 'true', kf_mega_args: { mega_candidate_timeout_s: 7200, gpu_ids: '9', budget: 99 } } : {}),
   ...(scenario === 'on_setup' ? { phases: 'setup' } : {}),
   ...(scenario === 'on_resume' ? { phases: 'kernel,final',
