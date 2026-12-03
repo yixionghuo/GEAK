@@ -26,10 +26,11 @@ runs this through one agent and banks the region only on "ok": true.
    sys.path); when it cannot be found or parsed, or <attr> is missing on either side, the overlap is still a
    conflict;
 5. it is the overlay the A/B measured: an integrate_result.json (or a per-candidate
-   integrate_result_<CAND_TAG>.json) accepted exactly this directory with a
-   complete A/B, and no code in it (_CODE_SUFFIXES) changed after that A/B's candidate leg finished. The
-   A/B's own records (e2e_validation.json, manifests.json, ...) land here after the A/B and are not
-   overlay content.
+   integrate_result_<CAND_TAG>.json) accepted exactly this directory with a complete A/B -- by its
+   accepted_overlay, or, when that field is missing, by an accepted/stack gate whose short_name and
+   cand_tag name this directory (cand_<short_name>[_<cand_tag>]) -- and no code in it (_CODE_SUFFIXES)
+   changed after that A/B's candidate leg finished. The A/B's own records (e2e_validation.json,
+   manifests.json, ...) land here after the A/B and are not overlay content.
 """
 from __future__ import annotations
 
@@ -305,6 +306,24 @@ def _is_ab_record_name(name: str) -> bool:
     return name in _AB_RECORDS or (name.startswith("integrate_result") and name.endswith(".json"))
 
 
+def _record_accepts(d: dict, overlay: Path) -> bool:
+    """Whether an A/B record accepted exactly this overlay directory.
+
+    accepted_overlay decides when it is present. Some integrator records omit it; such a record still
+    names its candidate by the CAND_TAG convention (roles/e2e_integrator.md): the candidate overlay is
+    cand_<short_name>_<cand_tag>, or cand_<short_name> without a tag. That fallback only counts for a
+    record whose gate carried the overlay forward (accepted / stack)."""
+    acc = d.get("accepted_overlay")
+    if acc:
+        return Path(acc).resolve() == overlay
+    if d.get("gate") not in ("accepted", "stack"):
+        return False
+    short, tag = d.get("short_name"), d.get("cand_tag")
+    if not isinstance(short, str) or not short:
+        return False
+    return overlay.name == (f"cand_{short}_{tag}" if isinstance(tag, str) and tag else f"cand_{short}")
+
+
 def _ab_record(overlay: Path, run_dir: Path) -> tuple[dict | None, Path | None]:
     """The integrate_result*.json whose A/B accepted exactly this overlay directory: the overlay's own
     records first, then any other under the run dir. Both the plain integrate_result.json and the
@@ -319,8 +338,7 @@ def _ab_record(overlay: Path, run_dir: Path) -> tuple[dict | None, Path | None]:
             continue
         seen.add(rp)
         d = _read_json(p) or {}
-        acc = d.get("accepted_overlay")
-        if acc and Path(acc).resolve() == overlay:
+        if _record_accepts(d, overlay):
             if d.get("ab_complete"):
                 return d, p
             if first[0] is None:
