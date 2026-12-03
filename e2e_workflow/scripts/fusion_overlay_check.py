@@ -25,7 +25,8 @@ runs this through one agent and banks the region only on "ok": true.
    importing anything (the top-level package's spec, which an editable install's finder resolves, then
    sys.path); when it cannot be found or parsed, or <attr> is missing on either side, the overlap is still a
    conflict;
-5. it is the overlay the A/B measured: an integrate_result.json accepted exactly this directory with a
+5. it is the overlay the A/B measured: an integrate_result.json (or a per-candidate
+   integrate_result_<CAND_TAG>.json) accepted exactly this directory with a
    complete A/B, and no code in it (_CODE_SUFFIXES) changed after that A/B's candidate leg finished. The
    A/B's own records (e2e_validation.json, manifests.json, ...) land here after the A/B and are not
    overlay content.
@@ -291,23 +292,40 @@ def _overlay_files(root: Path) -> dict[str, Path]:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in _OVERLAY_OUTPUT_DIRS]
         for f in filenames:
-            if f.endswith((".pyc", ".log", ".out")) or f in _AB_RECORDS:
+            if f.endswith((".pyc", ".log", ".out")) or _is_ab_record_name(f):
                 continue
             p = Path(dirpath) / f
             out[str(p.relative_to(root))] = p
     return out
 
 
+def _is_ab_record_name(name: str) -> bool:
+    """An integrator A/B record: integrate_result.json, or the per-candidate
+    integrate_result_<CAND_TAG>.json written when CAND_TAG is set (roles/e2e_integrator.md)."""
+    return name in _AB_RECORDS or (name.startswith("integrate_result") and name.endswith(".json"))
+
+
 def _ab_record(overlay: Path, run_dir: Path) -> tuple[dict | None, Path | None]:
-    """The integrate_result.json whose A/B accepted exactly this overlay directory: the overlay's own
-    record first, then any other under the run dir."""
-    own = overlay / "integrate_result.json"
-    for p in ([own] if own.is_file() else []) + sorted(run_dir.rglob("integrate_result.json")):
+    """The integrate_result*.json whose A/B accepted exactly this overlay directory: the overlay's own
+    records first, then any other under the run dir. Both the plain integrate_result.json and the
+    per-candidate integrate_result_<CAND_TAG>.json count, since the integrator may write only the latter.
+    A record with a complete A/B is preferred over a partial checkpoint for the same overlay."""
+    own = sorted(overlay.glob("integrate_result*.json"))
+    seen: set[Path] = set()
+    first: tuple[dict | None, Path | None] = (None, None)
+    for p in own + sorted(run_dir.rglob("integrate_result*.json")):
+        rp = p.resolve()
+        if rp in seen or not p.is_file():
+            continue
+        seen.add(rp)
         d = _read_json(p) or {}
         acc = d.get("accepted_overlay")
         if acc and Path(acc).resolve() == overlay:
-            return d, p
-    return None, None
+            if d.get("ab_complete"):
+                return d, p
+            if first[0] is None:
+                first = (d, p)
+    return first
 
 
 def validate_overlay(kf_overlay: str, initial_overlay: str, run_dir: Path) -> dict:

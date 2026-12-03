@@ -379,3 +379,25 @@ def test_a_definition_counts_every_binding_that_decides_it_at_import_time(tmp_pa
                              "rebinds": [{"target": "pkg2.b:C.m", "impl_module": "kf_impl", "impl_attr": "f"}]},
                             {"_patched/pkg2.b.py": same})
     assert check["ok"], check["problems"]
+
+
+def test_a_per_candidate_integrate_result_counts_as_the_ab_record(tmp_path):
+    """With CAND_TAG set the integrator may write only integrate_result_<CAND_TAG>.json (GLM-5.2 c40:
+    kf_idx_qk_prep_fused was dropped at validation because no plain integrate_result.json existed)."""
+    run_dir = tmp_path / "e2e_x"
+    ov = make_overlay(run_dir)
+    rec = run_dir / "integrate_kf_c1" / "integrate_result.json"
+    tagged = rec.with_name("integrate_result_c0_kf_c1.json")
+    rec.rename(tagged)
+    check = foc.validate_overlay(ov, "", run_dir)
+    assert check["ok"], check["problems"]
+    # a partial checkpoint for the same overlay does not shadow the complete tagged record
+    rec.write_text(json.dumps({"ab_complete": False, "accepted_overlay": ov}))
+    assert foc.validate_overlay(ov, "", run_dir)["ok"]
+    # only partial records -> still reported as an incomplete A/B
+    tagged.write_text(json.dumps({"ab_complete": False, "accepted_overlay": ov}))
+    assert any("not complete" in p for p in foc.validate_overlay(ov, "", run_dir)["problems"])
+    # a tagged record written inside the overlay is a record, not overlay content
+    first = foc.validate_overlay(ov, "", run_dir)["manifest_sha256"]
+    (Path(ov) / "integrate_result_c0_kf_c1.json").write_text("{}")
+    assert foc.validate_overlay(ov, "", run_dir)["manifest_sha256"] == first
