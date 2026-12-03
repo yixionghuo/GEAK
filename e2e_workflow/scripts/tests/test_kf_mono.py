@@ -569,6 +569,7 @@ class LaneScriptTest(unittest.TestCase):
         self.assertEqual(lr["status"], "applied", land)
         self.assertEqual(lr["target"], TARGET)
         self.assertEqual(lr["analysis"]["verdict"], "apply")
+        self.assertIn("--import-check", land["calls"][1]["cmd"])   # on by default; skipped where vllm is absent
         self.assertTrue(os.path.isfile(os.path.join(self.d, "mono", "analysis", "ANALYSIS.md")))
         p = run_with(lr["cand_overlay"], self.fw, "from vllm.model_executor.models import toy\n"
                      "print(type(toy.ToyModel().layers[0]).__name__)")

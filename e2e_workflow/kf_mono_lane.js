@@ -108,7 +108,7 @@ phase('Apply');
 const ap = await runCmd(`${PY} apply --handback ${shq(hb)} --out ${shq(A.cand_overlay || `${OUT}/cand_overlay`)}` +
   ` --base-overlay ${shq(A.base_overlay || '')} --analysis ${shq(`${OUT}/analysis/analysis.json`)}` +
   ` --framework ${shq(A.framework || '')} --tp ${parseInt(A.tp, 10) || an.tp || 1}` +
-  (A.import_check ? ' --import-check' : ''), 'Apply kf_mono:apply', APPLY_SCHEMA);
+  (A.import_check === false ? '' : ' --import-check'), 'Apply kf_mono:apply', APPLY_SCHEMA);
 if (!ap || !ap.ok) return { status: 'apply_failed', reason: ap ? (ap.problems || []).join('; ') : 'kf_mono.py apply did not run',
   analysis: an, apply: ap };
 return { status: 'applied', cand_overlay: ap.overlay, target: (ap.rebind || {}).target || '', analysis: an, apply: ap };
