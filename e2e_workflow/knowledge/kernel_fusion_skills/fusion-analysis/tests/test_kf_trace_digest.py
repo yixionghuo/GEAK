@@ -151,7 +151,20 @@ def test_all_ranks_idle_dominated_keeps_least_idle_and_flags_it(tmp_path):
     assert D.main(["--trace-dir", str(pt), "--out", str(out)]) == 0
     d = json.loads((out / "digest.json").read_text())["groups"]["."]
     assert d["trace"].endswith("TP-1.trace.json.gz") and d["idle_dominated"] is True
+    assert d["ranks_checked"] == 2
+    assert [os.path.basename(s["trace"]) for s in d["skipped_idle_ranks"]] == ["x-TP-0.trace.json.gz"]
     assert "IDLE-dominated" in (out / "digest.md").read_text()
+
+
+def test_least_idle_rank_kept_even_when_the_last_candidate_is_idler(tmp_path):
+    pt = tmp_path / "pt"
+    _step_trace(pt / "x-TP-0.trace.json.gz", ["IDLE"] * 3 + ["VERIFY"])     # 75% IDLE, checked first
+    _step_trace(pt / "x-TP-1.trace.json.gz", ["IDLE"] * 4)                  # 100% IDLE, last candidate
+    out = tmp_path / "out"
+    assert D.main(["--trace-dir", str(pt), "--out", str(out)]) == 0
+    d = json.loads((out / "digest.json").read_text())["groups"]["."]
+    assert d["trace"].endswith("TP-0.trace.json.gz") and d["idle_dominated"] is True
+    assert [os.path.basename(s["trace"]) for s in d["skipped_idle_ranks"]] == ["x-TP-1.trace.json.gz"]
 
 
 def test_explicit_single_idle_trace_is_kept_and_flagged(tmp_path):
@@ -160,7 +173,8 @@ def test_explicit_single_idle_trace_is_kept_and_flagged(tmp_path):
     out = tmp_path / "out"
     assert D.main(["--trace", str(p), "--out", str(out)]) == 0
     d = next(iter(json.loads((out / "digest.json").read_text())["groups"].values()))
-    assert d["idle_dominated"] is True and d["skipped_idle_ranks"] == []
+    assert d["idle_dominated"] is True and d["skipped_idle_ranks"] == [] and d["ranks_checked"] == 1
+    assert "none of the 1 rank(s) checked" in (out / "digest.md").read_text()
 
 
 def test_short_name():

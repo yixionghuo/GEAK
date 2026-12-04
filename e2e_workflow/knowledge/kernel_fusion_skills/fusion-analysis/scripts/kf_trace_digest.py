@@ -309,8 +309,9 @@ def to_md(groups: dict[str, dict], live: dict | None = None) -> str:
                    "annotated device time is IDLE steps (a DP rank with no requests of its own, running the forward only "
                    "to take part in the EP collectives); its sequence would misrepresent the served steps."), ""]
         if d.get("idle_dominated"):
-            L += [(f"> Every rank of this group is IDLE-dominated ({100 * d['kind_share'].get('IDLE', 0):.0f}% IDLE); "
-                   "read its shares with care."), ""]
+            L += [(f"> The rank used is IDLE-dominated ({100 * d['kind_share'].get('IDLE', 0):.0f}% IDLE) and none of "
+                   f"the {d.get('ranks_checked', 1)} rank(s) checked is not; its median step and shares may not "
+                   "represent served steps -- read them with care."), ""]
         un = d.get("unannotated") or {}
         if un.get("kernels"):
             warn = un["share_of_trace"] >= UNANNOTATED_WARN
@@ -318,8 +319,9 @@ def to_md(groups: dict[str, dict], live: dict | None = None) -> str:
                    f"{100 * un['share_of_trace']:.1f}% of the trace's kernel time, outside every step[...] window"),
                   ("- " + ("**Not negligible:** " if warn else "")
                    + "this work runs without entering ModelRunner.forward (e.g. a speculative draft loop replaying its "
-                   "own graph, verify metadata built before the target forward). It belongs to the decode path: count "
-                   "it in that phase's denominator and look for fusion regions in it (draft / MTP / metadata)."), "",
+                   "own graph, verify metadata built before the target forward, sampling / copies between steps). "
+                   "Attribute it to a phase by its kernels (usually the decode / draft path), count it in that phase's "
+                   "denominator, and look for fusion regions in it (draft / MTP / metadata)."), "",
                   "| kernel | calls | us | % unannotated |", "|---|---|---|---|"]
             L += [f"| `{r['kernel']}` | {r['calls']} | {r['us']} | {r['pct']} |" for r in un["top_kernels"]]
             L.append("")
@@ -382,11 +384,14 @@ def main(argv: list[str] | None = None) -> int:
                 d = None
                 continue
             break
-        if d is None and idle_seen:          # every readable rank is IDLE-dominated: keep the least idle one
-            d = min(idle_seen, key=lambda x: x["kind_share"].get("IDLE", 0.0))
-            idle_seen.remove(d)
+        if idle_seen and (d is None or d["kind_share"].get("IDLE", 0.0) >= IDLE_DOMINANT):
+            # no non-IDLE rank among those checked: keep the least idle of all of them
+            pool = idle_seen + ([d] if d is not None else [])
+            d = min(pool, key=lambda x: x["kind_share"].get("IDLE", 0.0))
+            idle_seen = [x for x in pool if x is not d]
         if d is not None and d["kind_share"].get("IDLE", 0.0) >= IDLE_DOMINANT:
             d["idle_dominated"] = True
+            d["ranks_checked"] = 1 + len(idle_seen)
         if d is None:
             sys.stderr.write(f"group {g}: no usable trace\n")
             continue
