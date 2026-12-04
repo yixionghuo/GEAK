@@ -111,12 +111,32 @@ def test_unannotated_kernels_are_reported_not_dropped(tmp_path):
     assert D.main(["--trace-dir", str(tmp_path / "pt"), "--out", str(out)]) == 0
     d = json.loads((out / "digest.json").read_text())["groups"]["."]
     un = d["unannotated"]
-    assert un["kernels"] == 4 and un["busy_us"] == 40.0
-    assert un["share_of_trace"] == pytest.approx(40 / 80)
+    # 3 draft kernels sit between steps; the 4th follows the last step (window edge) and is kept apart
+    assert un["kernels"] == 3 and un["busy_us"] == 30.0
+    assert un["edge_kernels"] == 1 and un["edge_us"] == 10.0
+    assert un["share_of_span"] == pytest.approx(30 / 70, abs=1e-4)             # 4 steps x 10 us + 30 us in between
     assert un["top_kernels"][0]["kernel"] == "_draft_topk1_partial_argmax_kernel"
     assert d["step_kinds"]["VERIFY"]["busy_us_per_step"] == 10.0     # step stats unchanged
     md = (out / "digest.md").read_text()
-    assert "### UNANNOTATED: 4 kernels" in md and "Not negligible" in md
+    assert "### UNANNOTATED: 3 kernels" in md and "Not negligible" in md and "window's edges" in md
+
+
+def test_kernels_of_steps_cut_by_the_profiler_window_are_edge_not_unannotated(tmp_path):
+    """A capture that starts and ends mid-step: the cut steps' kernels carry no span but are not a
+    code path that skips annotation, so they must not trip the UNANNOTATED warning."""
+    p = tmp_path / "pt" / "x-TP-0.trace.json.gz"
+    _step_trace(p, ["VERIFY"] * 4)
+    with gzip.open(p, "rt") as f:
+        ev = json.load(f)["traceEvents"]
+    ev += [{"ph": "X", "cat": "kernel", "name": "cut_step_tail", "ts": 10.0, "dur": 50.0, "pid": 1, "tid": 7},
+           {"ph": "X", "cat": "kernel", "name": "cut_step_head", "ts": 99999.0, "dur": 50.0, "pid": 1, "tid": 7}]
+    with gzip.open(p, "wt") as f:
+        json.dump({"traceEvents": ev}, f)
+    out = tmp_path / "out"
+    assert D.main(["--trace-dir", str(tmp_path / "pt"), "--out", str(out)]) == 0
+    un = json.loads((out / "digest.json").read_text())["groups"]["."]["unannotated"]
+    assert un["kernels"] == 0 and un["share_of_span"] == 0 and un["edge_kernels"] == 2 and un["edge_us"] == 100.0
+    assert "### UNANNOTATED" not in (out / "digest.md").read_text()
 
 
 def test_trace_without_step_annotations_has_no_unannotated_section(tmp_path):
@@ -174,7 +194,48 @@ def test_explicit_single_idle_trace_is_kept_and_flagged(tmp_path):
     assert D.main(["--trace", str(p), "--out", str(out)]) == 0
     d = next(iter(json.loads((out / "digest.json").read_text())["groups"].values()))
     assert d["idle_dominated"] is True and d["skipped_idle_ranks"] == [] and d["ranks_checked"] == 1
-    assert "none of the 1 rank(s) checked" in (out / "digest.md").read_text()
+    assert d["rank_choice"] == "single_trace"
+    assert "passed as a single --trace" in (out / "digest.md").read_text()
+
+
+def test_idle_switch_never_falls_back_to_an_older_capture_of_the_same_rank(tmp_path):
+    """Two rank-0 files in one capture dir (the newer one IDLE-dominated, the older one a previous capture
+    that may have run another config) and one rank-1 file: the switch must land on rank 1."""
+    pt = tmp_path / "pt"
+    new0, old0, r1 = pt / "200-TP-0.trace.json.gz", pt / "100-TP-0.trace.json.gz", pt / "200-TP-1.trace.json.gz"
+    _step_trace(new0, ["IDLE"] * 4)
+    _step_trace(old0, ["VERIFY"] * 4)
+    _step_trace(r1, ["VERIFY", "DRAFT"] * 2)
+    os.utime(old0, (1, 1))
+    out = tmp_path / "out"
+    assert D.main(["--trace-dir", str(pt), "--out", str(out)]) == 0
+    d = json.loads((out / "digest.json").read_text())["groups"]["."]
+    assert d["trace"] == str(r1) and d["rank_choice"] == "auto"
+    assert [s["trace"] for s in d["skipped_idle_ranks"]] == [str(new0)]
+
+
+def test_other_ranks_are_tried_in_ascending_rank_order_not_by_mtime(tmp_path):
+    pt = tmp_path / "pt"
+    _step_trace(pt / "x-TP-0.trace.json.gz", ["IDLE"] * 4)
+    _step_trace(pt / "x-TP-3.trace.json.gz", ["VERIFY"] * 4)                 # newest file
+    _step_trace(pt / "x-TP-1.trace.json.gz", ["VERIFY"] * 4)
+    os.utime(pt / "x-TP-1.trace.json.gz", (1, 1))                           # oldest file, lowest other rank
+    out = tmp_path / "out"
+    assert D.main(["--trace-dir", str(pt), "--out", str(out)]) == 0
+    d = json.loads((out / "digest.json").read_text())["groups"]["."]
+    assert d["trace"].endswith("x-TP-1.trace.json.gz")
+
+
+def test_explicit_rank_is_kept_even_when_idle_dominated(tmp_path):
+    pt = tmp_path / "pt"
+    _step_trace(pt / "x-TP-0.trace.json.gz", ["IDLE"] * 4)
+    _step_trace(pt / "x-TP-1.trace.json.gz", ["VERIFY"] * 4)
+    out = tmp_path / "out"
+    assert D.main(["--trace-dir", str(pt), "--rank", "0", "--out", str(out)]) == 0
+    d = json.loads((out / "digest.json").read_text())["groups"]["."]
+    assert d["trace"].endswith("x-TP-0.trace.json.gz")
+    assert d["rank_choice"] == "explicit_rank" and d["idle_dominated"] is True and d["skipped_idle_ranks"] == []
+    assert "--rank was given" in (out / "digest.md").read_text()
 
 
 def test_short_name():

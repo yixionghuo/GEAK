@@ -13,12 +13,16 @@ DIR may hold traces at any depth. Traces are grouped by their parent directory (
 sampling point / one capture) and one rank is kept per group (``TP-<rank>`` / ``rank<rank>`` in the
 file name; the first file when no name carries a rank). Under DP attention a rank can spend the whole
 window in IDLE steps (no requests of its own, forwarding only for the EP collectives); when IDLE steps
-are at least half of a rank's annotated time another rank of the group is used instead, and the skip is
-recorded (``skipped_idle_ranks``).
+are at least half of the default rank's annotated time, the group's other ranks are tried in ascending rank order (the
+newest file of each; an older file of the same rank is only a fallback for an unreadable one) and the first
+one below that share is used; the skip is recorded (``skipped_idle_ranks``). An explicit --rank is kept as
+given (only flagged). Cost: up to MAX_IDLE_SKIPS (4) extra traces are loaded per group, so on large
+traces the digest can take several times longer when rank 0 is IDLE-dominated.
 
 Kernels outside every step window (code paths that never enter ModelRunner.forward, e.g. a speculative
-draft loop replaying its own graph) are reported as UNANNOTATED with their share of the trace's kernel
-time, instead of being dropped.
+draft loop replaying its own graph) are reported as UNANNOTATED with their share of the kernel time between
+the first step's start and the last step's end, instead of being dropped; kernels before the first or after
+the last step (a step cut by the profiler window) are counted apart as edge kernels.
 
 Per trace and per step kind (the label inside sglang's ``step[...]`` GPU annotation, e.g. DECODE,
 EXTEND, VERIFY, DRAFT; the whole window when the trace has no step annotations):
@@ -50,8 +54,8 @@ STEP_RE = re.compile(r"^step\[([A-Za-z_]+)")
 RANK_RE = re.compile(r"(?:TP-|rank|_tp)(\d+)")
 SHORT_US = 5.0
 IDLE_DOMINANT = 0.5       # a rank whose annotated device time is >= this share IDLE steps is not representative
-MAX_IDLE_SKIPS = 4        # bound the extra traces loaded while looking for a non-IDLE rank
-UNANNOTATED_WARN = 0.02   # flag kernel time outside every step window at or above this share of the trace
+MAX_IDLE_SKIPS = 4        # bound the extra traces loaded while looking for a non-IDLE rank (digest cost)
+UNANNOTATED_WARN = 0.02   # flag kernel time outside every step window at or above this share of the step span
 FRAME_HINT = re.compile(r"(sglang|vllm|aiter|atom|flydsl|triton_kernels)[/.]")
 MODULE_RE = re.compile(r"^nn\.Module: (\w+?)(?:_\d+)?$")
 FORWARD_RE = re.compile(r"^(.+?\.py)\(\d+\): forward$")
@@ -104,6 +108,41 @@ def discover(trace_dir: str, rank: int) -> dict[str, list[str]]:
         ranked = [f for f in files if (m := RANK_RE.search(os.path.basename(f))) and int(m.group(1)) == rank]
         picked[g] = ranked + [f for f in files if f not in ranked]
     return picked
+
+
+def trace_rank(path: str) -> int | None:
+    m = RANK_RE.search(os.path.basename(path))
+    return int(m.group(1)) if m else None
+
+
+def other_ranks(cands: list[str], rank: int | None) -> list[tuple[int, list[str]]]:
+    """The group's other ranks in ascending rank order, each with its files newest first (as discover()
+    sorted them). Files carrying no rank, or the current rank, are not candidates for a rank switch."""
+    by_rank: dict[int, list[str]] = defaultdict(list)
+    for f in cands:
+        r = trace_rank(f)
+        if r is not None and r != rank:
+            by_rank[r].append(f)
+    return sorted(by_rank.items())
+
+
+def first_usable(files: list[str], top: int) -> dict | None:
+    """Digest of the first readable trace with GPU kernels: a truncated / kernel-less file (a failed
+    capture) falls back to the next, older one."""
+    for path in files:
+        try:
+            d = digest_trace(path, top)
+        except (OSError, EOFError, ValueError) as e:   # truncated .gz, cut-off JSON
+            sys.stderr.write(f"skip unreadable trace {path}: {type(e).__name__}: {e}\n")
+            continue
+        if d["num_kernels"]:
+            return d
+        sys.stderr.write(f"skip trace without GPU kernels {path}\n")
+    return None
+
+
+def idle_share(d: dict) -> float:
+    return d["kind_share"].get("IDLE", 0.0)
 
 
 def frame_index(events: list[dict]):
@@ -218,9 +257,20 @@ def digest_trace(path: str, top: int) -> dict:
     # Kernels outside every step window: work a code path runs without entering ModelRunner.forward (e.g. an
     # EAGLE draft loop replaying its own CUDA graph, verify metadata built before the target forward). Dropping
     # them hides those regions and inflates every other share, so they are reported on their own.
+    # Only the span from the first step's start to the last step's end counts: a step cut by the profiler
+    # window's start or end leaves its kernels without a span, and those edge kernels are not a code path that
+    # skips annotation -- they are kept apart (edge_kernels / edge_us) and out of the share.
     inside = {id(k) for ks in per_step for k in ks}
-    outside = [k for k in kernels if id(k) not in inside] if steps else []
     total_us = sum(k.get("dur", 0) for k in kernels)
+    outside, edge = [], []
+    span_us = 0.0
+    if steps:
+        lo, hi = windows[0][1], max(w[2] for w in windows)
+        for k in kernels:
+            in_span = lo <= k["ts"] <= hi
+            span_us += k.get("dur", 0) if in_span else 0.0
+            if id(k) not in inside:
+                (outside if in_span else edge).append(k)
     un_agg: dict[str, list[float]] = defaultdict(list)
     for k in outside:
         un_agg[k["name"]].append(k.get("dur", 0))
@@ -228,7 +278,9 @@ def digest_trace(path: str, top: int) -> dict:
     unannotated = {
         "kernels": len(outside),
         "busy_us": round(un_us, 1),
-        "share_of_trace": round(un_us / (total_us or 1.0), 4),
+        "share_of_span": round(un_us / (span_us or 1.0), 4),   # of kernel time between first step start and last end
+        "edge_kernels": len(edge),
+        "edge_us": round(sum(k.get("dur", 0) for k in edge), 1),
         "top_kernels": sorted(({"kernel": short_name(n), "calls": len(d), "us": round(sum(d), 2),
                                 "pct": round(100 * sum(d) / (un_us or 1.0), 2)} for n, d in un_agg.items()),
                               key=lambda r: -r["us"])[:top],
@@ -309,14 +361,19 @@ def to_md(groups: dict[str, dict], live: dict | None = None) -> str:
                    "annotated device time is IDLE steps (a DP rank with no requests of its own, running the forward only "
                    "to take part in the EP collectives); its sequence would misrepresent the served steps."), ""]
         if d.get("idle_dominated"):
-            L += [(f"> The rank used is IDLE-dominated ({100 * d['kind_share'].get('IDLE', 0):.0f}% IDLE) and none of "
-                   f"the {d.get('ranks_checked', 1)} rank(s) checked is not; its median step and shares may not "
-                   "represent served steps -- read them with care."), ""]
+            why = {"explicit_rank": "--rank was given, so no other rank was tried",
+                   "single_trace": "it was passed as a single --trace, so no other rank was tried"}.get(
+                d.get("rank_choice"), f"none of the {d.get('ranks_checked', 1)} rank(s) checked is below {IDLE_DOMINANT:.0%} IDLE")
+            L += [(f"> The rank used is IDLE-dominated ({100 * d['kind_share'].get('IDLE', 0):.0f}% IDLE); {why}. "
+                   "Its median step and shares may not represent served steps -- read them with care."), ""]
         un = d.get("unannotated") or {}
         if un.get("kernels"):
-            warn = un["share_of_trace"] >= UNANNOTATED_WARN
+            warn = un["share_of_span"] >= UNANNOTATED_WARN
             L += [(f"### UNANNOTATED: {un['kernels']} kernels, {un['busy_us']} us = "
-                   f"{100 * un['share_of_trace']:.1f}% of the trace's kernel time, outside every step[...] window"),
+                   f"{100 * un['share_of_span']:.1f}% of the kernel time between the first step's start and the last "
+                   f"step's end, outside every step[...] window"
+                   + (f" ({un['edge_kernels']} kernels / {un['edge_us']} us at the profiler window's edges, from steps "
+                      "cut by the window, not counted)" if un.get("edge_kernels") else "")),
                   ("- " + ("**Not negligible:** " if warn else "")
                    + "this work runs without entering ModelRunner.forward (e.g. a speculative draft loop replaying its "
                    "own graph, verify metadata built before the target forward, sampling / copies between steps). "
@@ -348,13 +405,19 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--trace", action="append", default=[])
     ap.add_argument("--trace-dir", default="")
-    ap.add_argument("--rank", type=int, default=0)
+    ap.add_argument("--rank", type=int, default=None,
+                    help="rank to digest per group (default 0; when not given, an IDLE-dominated rank 0 is "
+                         "replaced by another rank of the same capture)")
     ap.add_argument("--top", type=int, default=30)
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
-    picked = dict(discover(a.trace_dir, a.rank)) if a.trace_dir else {}
+    explicit_rank = a.rank is not None
+    picked = dict(discover(a.trace_dir, a.rank if explicit_rank else 0)) if a.trace_dir else {}
+    single = set()
     for t in a.trace:
-        picked[os.path.basename(os.path.dirname(os.path.abspath(t))) + "/" + os.path.basename(t)] = [t]
+        key = os.path.basename(os.path.dirname(os.path.abspath(t))) + "/" + os.path.basename(t)
+        picked[key] = [t]
+        single.add(key)
     if not picked:
         sys.stderr.write("no trace files found\n")
         return 2
@@ -362,41 +425,40 @@ def main(argv: list[str] | None = None) -> int:
     groups = {}
     live: dict[str, Counter] = defaultdict(Counter)
     for g, cands in picked.items():
-        d = None
-        idle_seen: list[dict] = []          # readable traces skipped because IDLE steps dominate them
-        for path in cands:
-            try:
-                d = digest_trace(path, a.top)
-            except (OSError, EOFError, ValueError) as e:   # truncated .gz, cut-off JSON
-                sys.stderr.write(f"skip unreadable trace {path}: {type(e).__name__}: {e}\n")
-                continue
-            if not d["num_kernels"]:
-                sys.stderr.write(f"skip trace without GPU kernels {path}\n")
-                d = None
-                continue
-            idle = d["kind_share"].get("IDLE", 0.0)
-            if idle >= IDLE_DOMINANT and len(idle_seen) < MAX_IDLE_SKIPS and path != cands[-1]:
-                # DP attention: this rank had no requests in the window and ran IDLE forwards only to take part
-                # in the EP collectives. Its kernel chain matches, but its shares and median step do not
-                # represent served steps -- try another rank of the same capture.
-                sys.stderr.write(f"skip IDLE-dominated rank {path} ({100 * idle:.0f}% IDLE)\n")
-                idle_seen.append(d)
-                d = None
-                continue
-            break
-        if idle_seen and (d is None or d["kind_share"].get("IDLE", 0.0) >= IDLE_DOMINANT):
-            # no non-IDLE rank among those checked: keep the least idle of all of them
-            pool = idle_seen + ([d] if d is not None else [])
-            d = min(pool, key=lambda x: x["kind_share"].get("IDLE", 0.0))
-            idle_seen = [x for x in pool if x is not d]
-        if d is not None and d["kind_share"].get("IDLE", 0.0) >= IDLE_DOMINANT:
-            d["idle_dominated"] = True
-            d["ranks_checked"] = 1 + len(idle_seen)
+        d = first_usable(cands, a.top)
         if d is None:
             sys.stderr.write(f"group {g}: no usable trace\n")
             continue
-        d["skipped_idle_ranks"] = [{"trace": x["trace"], "idle_share": x["kind_share"].get("IDLE", 0.0)}
-                                   for x in idle_seen]
+        idle_seen: list[dict] = []          # other ranks tried because the chosen one is IDLE-dominated
+        if g in single:
+            choice = "single_trace"
+        elif explicit_rank:
+            choice = "explicit_rank"
+        else:
+            choice = "auto"
+            if idle_share(d) >= IDLE_DOMINANT:
+                # DP attention: this rank had no requests in the window and ran IDLE forwards only to take part
+                # in the EP collectives. Its kernel chain matches, but its shares and median step do not
+                # represent served steps -- try the other ranks of the same capture, lowest rank first, newest
+                # file of each (an older file of the same rank may be a failed capture with another config).
+                sys.stderr.write(f"IDLE-dominated rank {d['trace']} ({100 * idle_share(d):.0f}% IDLE): "
+                                 "trying other ranks\n")
+                seen = [d]
+                for _r, files in other_ranks(cands, trace_rank(d["trace"]))[:MAX_IDLE_SKIPS]:
+                    x = first_usable(files, a.top)
+                    if x is None:
+                        continue
+                    seen.append(x)
+                    if idle_share(x) < IDLE_DOMINANT:
+                        break
+                # the first non-IDLE rank found, else the least idle of every rank checked
+                d = next((x for x in seen if idle_share(x) < IDLE_DOMINANT), None) or min(seen, key=idle_share)
+                idle_seen = [x for x in seen if x is not d]
+        if idle_share(d) >= IDLE_DOMINANT:
+            d["idle_dominated"] = True
+            d["ranks_checked"] = 1 + len(idle_seen)
+        d["rank_choice"] = choice
+        d["skipped_idle_ranks"] = [{"trace": x["trace"], "idle_share": idle_share(x)} for x in idle_seen]
         for x in idle_seen:
             x.pop("_live", None)
         safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", g).strip("_") or "trace"
