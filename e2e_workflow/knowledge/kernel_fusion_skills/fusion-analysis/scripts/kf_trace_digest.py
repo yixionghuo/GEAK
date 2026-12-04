@@ -13,7 +13,7 @@ DIR may hold traces at any depth. Traces are grouped by their parent directory (
 sampling point / one capture) and one rank is kept per group (``TP-<rank>`` / ``rank<rank>`` in the
 file name; the first file when no name carries a rank). Under DP attention a rank can spend the whole
 window in IDLE steps (no requests of its own, forwarding only for the EP collectives); when IDLE steps
-are the majority of a rank's annotated time another rank of the group is used instead, and the skip is
+are at least half of a rank's annotated time another rank of the group is used instead, and the skip is
 recorded (``skipped_idle_ranks``).
 
 Kernels outside every step window (code paths that never enter ModelRunner.forward, e.g. a speculative
