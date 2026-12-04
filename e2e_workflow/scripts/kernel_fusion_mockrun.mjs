@@ -227,7 +227,15 @@ const workflow = async (ref, wfArgs) => {
   const iso = { kf_c1: 1.4, kf_c2: 1.3, kf_c4: 1.5 }[short] || 1.1;
   return { eval_dir: `${EV}/kernels/_exp/${short}`, final_patch: `${EV}/kernels/_exp/${short}/final_patch.diff`,
     final_geomean: iso, final_weighted: iso, final_speedup: iso, validation_status: 'accepted', winner: { source: 'triton' },
-    report_path: `${EV}/kernels/_exp/${short}/tech_lead_report.md` };
+    report_path: `${EV}/kernels/_exp/${short}/tech_lead_report.md`,
+    // A mode=mega lane reports whether it selected a finalist; *_nodeliver: it did not, and its registry holds a
+    // scored candidate (*_nodeliver_scored) or none.
+    ...(wfArgs.mode === 'mega' ? { mode: 'mega', mega_deliverable: !scenario.includes('nodeliver'),
+      ...(scenario.includes('nodeliver') ? { final_speedup: 0, final_weighted: 0, final_geomean: 0,
+        mega_candidate_registry: scenario.includes('scored')
+          ? [{ id: 'cand_a', status: 'scored', absolute_score: 1.2, patch: `${EV}/kernels/_exp/${short}/cand_a.diff` },
+            { id: 'cand_b', status: 'runnable', absolute_score: 1.5, patch: `${EV}/kernels/_exp/${short}/cand_b.diff` }]
+          : [] } : {}) } : {}) };
 };
 const args = {
   workflow_dir: WF_DIR, kernel_workflow_dir: path.resolve(WF_DIR, '..', 'kernel_workflow'),
@@ -244,6 +252,7 @@ const args = {
   ...(scenario.includes('budget1') ? { head_budget: 1 } : {}),
   ...(scenario.includes('rule') ? {} : { head_multi_min_pct: 0, kf_stack_on_head: 'false' }),
   ...(scenario.includes('levels') ? { kf_implementable_levels: 'L1,L2' } : {}),
+  ...(scenario.includes('megamode') ? { kf_mega_mode: 'true', kf_mega_args: { mega_candidate_timeout_s: 7200, gpu_ids: '9', budget: 99 } } : {}),
   ...(scenario === 'on_setup' ? { phases: 'setup' } : {}),
   ...(scenario === 'on_resume' ? { phases: 'kernel,final',
     state: JSON.parse(await readFile(process.env.KF_MOCK_STATE, 'utf8')) } : {}),

@@ -150,11 +150,11 @@ test('a lane the workflow gave up on is fenced, a returned one is not', async ()
 });
 
 test('kernel_lane gives its setup agents the long guard and recovers a baseline the guard cut off', () => {
-  assert.match(KL, /const SETUP_AGENT_TIMEOUT_MS = parseInt\(A\.setup_agent_timeout_ms != null \? A\.setup_agent_timeout_ms : 10800000, 10\);/);
-  assert.match(KL, /const tmo = o && o\.timeout_ms > 0 \? o\.timeout_ms : AGENT_TIMEOUT_MS;/);
-  assert.match(KL, /delete o\.timeout_ms;/, 'the guard option never reaches agent()');
-  for (const l of ["label: 'director:setup'", "label: 'benchmark_engineer'", "label: 'profile_engineer:baseline'"])
-    assert.ok(KL.includes(`${l}, schema: `) && new RegExp(`${l.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}, schema: \\w+, timeout_ms: SETUP_AGENT_TIMEOUT_MS`).test(KL), l);
+  // The lane's guard is 3 h for every agent by default (a multi-rank UT task raises it to fit its UT runs);
+  // a per-call timeout_ms is stripped before agent().
+  assert.match(KL, /const AGENT_TIMEOUT_MS = parseInt\(A\.agent_timeout_ms != null \? A\.agent_timeout_ms : 10800000, 10\);/);
+  assert.match(KL, /const timeoutMs = Number\(o && o\.timeout_ms\) > 0 \? Number\(o\.timeout_ms\) : AGENT_WAIT_MS;/);
+  assert.match(KL, /\['timeout_ms', 'timeout_marker', 'max_retries'\]\.includes\(k\)/, 'the guard option never reaches agent()');
   const i = KL.indexOf("label: 'benchmark_engineer:recover'"), t = KL.indexOf("throw new Error('Benchmark setup failed: no baseline recorded')");
   assert.ok(i > 0 && t > i, 'the recovery runs before the lane is failed');
   assert.match(fs.readFileSync(path.join(ROOT, '..', 'kernel_workflow', 'roles', 'benchmark_engineer.md'), 'utf8'), /## PHASE=recover/);
