@@ -51,7 +51,7 @@ The caller supplies these; the file names and paths are given in its instruction
 
 | Input | Use |
 |---|---|
-| Trace digest (`kf_trace_digest.py` output) | Per step kind: steps, busy/span/idle, kernels per step, short-kernel share, top kernels, the repeating per-layer block, the full ordered kernel sequence of the median step with gaps and launching frames; the **Live model code** table |
+| Trace digest (`kf_trace_digest.py` output) | Per step kind: steps, busy/span/idle, kernels per step, short-kernel share, top kernels, the repeating per-layer block, the full ordered kernel sequence of the median step with gaps and launching frames; the **Live model code** table; the **UNANNOTATED** kernel time outside every step window (count it in the decode phase and search it for draft / metadata regions); the rank used and any IDLE-dominated rank skipped |
 | Raw traces | Any detail the digest does not carry |
 | Workload summary | Per-point weights: the share of serving time of each phase and shape |
 | Model configuration | Structural parameters |

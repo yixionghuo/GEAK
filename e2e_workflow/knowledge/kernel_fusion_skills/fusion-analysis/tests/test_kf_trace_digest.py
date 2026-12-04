@@ -84,6 +84,85 @@ def test_skips_truncated_and_kernel_less_traces(tmp_path):
     assert D.main(["--trace-dir", str(tmp_path / "traces"), "--out", str(tmp_path / "out2")]) == 3
 
 
+def _step_trace(path: Path, kinds: list[str], extra_outside: float = 0.0):
+    """One step per entry of `kinds` (each 2 kernels of 5 us), plus an optional kernel outside every step."""
+    ev, ts = [], 1000.0
+    for kind in kinds:
+        start = ts
+        for name in ("attn_kernel", "moe_kernel"):
+            ev.append({"ph": "X", "cat": "kernel", "name": name, "ts": ts, "dur": 5.0, "pid": 1, "tid": 7,
+                       "args": {"stream": 7}})
+            ts += 6.0
+        ev.append({"ph": "X", "cat": "gpu_user_annotation", "name": f"step[{kind} bs=1]", "ts": start,
+                   "dur": ts - start, "pid": 1, "tid": 7})
+        ts += 20.0
+        if extra_outside:
+            ev.append({"ph": "X", "cat": "kernel", "name": "_draft_topk1_partial_argmax_kernel", "ts": ts,
+                       "dur": extra_outside, "pid": 1, "tid": 7, "args": {"stream": 7}})
+            ts += extra_outside + 20.0
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wt") as f:
+        json.dump({"traceEvents": ev}, f)
+
+
+def test_unannotated_kernels_are_reported_not_dropped(tmp_path):
+    _step_trace(tmp_path / "pt" / "x-TP-0.trace.json.gz", ["VERIFY"] * 4, extra_outside=10.0)
+    out = tmp_path / "out"
+    assert D.main(["--trace-dir", str(tmp_path / "pt"), "--out", str(out)]) == 0
+    d = json.loads((out / "digest.json").read_text())["groups"]["."]
+    un = d["unannotated"]
+    assert un["kernels"] == 4 and un["busy_us"] == 40.0
+    assert un["share_of_trace"] == pytest.approx(40 / 80)
+    assert un["top_kernels"][0]["kernel"] == "_draft_topk1_partial_argmax_kernel"
+    assert d["step_kinds"]["VERIFY"]["busy_us_per_step"] == 10.0     # step stats unchanged
+    md = (out / "digest.md").read_text()
+    assert "### UNANNOTATED: 4 kernels" in md and "Not negligible" in md
+
+
+def test_trace_without_step_annotations_has_no_unannotated_section(tmp_path):
+    p = tmp_path / "pt" / "x-TP-0.trace.json.gz"
+    p.parent.mkdir(parents=True)
+    with gzip.open(p, "wt") as f:
+        json.dump({"traceEvents": [{"ph": "X", "cat": "kernel", "name": "k", "ts": 1, "dur": 3, "pid": 1, "tid": 7}]}, f)
+    assert D.main(["--trace-dir", str(tmp_path / "pt"), "--out", str(tmp_path / "out")]) == 0
+    d = json.loads((tmp_path / "out" / "digest.json").read_text())["groups"]["."]
+    assert d["unannotated"]["kernels"] == 0 and "WINDOW" in d["step_kinds"]
+
+
+def test_idle_dominated_rank_is_skipped_for_a_serving_rank(tmp_path):
+    pt = tmp_path / "pt"
+    _step_trace(pt / "x-TP-0-DP-0-EP-0.trace.json.gz", ["IDLE", "DRAFT"] * 3 + ["IDLE"])   # DP rank without requests
+    _step_trace(pt / "x-TP-1-DP-1-EP-1.trace.json.gz", ["VERIFY", "DRAFT"] * 3)
+    out = tmp_path / "out"
+    assert D.main(["--trace-dir", str(pt), "--out", str(out)]) == 0
+    d = json.loads((out / "digest.json").read_text())["groups"]["."]
+    assert d["trace"].endswith("TP-1-DP-1-EP-1.trace.json.gz")
+    assert [os.path.basename(s["trace"]) for s in d["skipped_idle_ranks"]] == ["x-TP-0-DP-0-EP-0.trace.json.gz"]
+    assert d["skipped_idle_ranks"][0]["idle_share"] == pytest.approx(4 / 7, abs=1e-3)
+    assert "VERIFY" in d["step_kinds"] and not d.get("idle_dominated")
+    assert "Rank choice: skipped" in (out / "digest.md").read_text()
+
+
+def test_all_ranks_idle_dominated_keeps_least_idle_and_flags_it(tmp_path):
+    pt = tmp_path / "pt"
+    _step_trace(pt / "x-TP-0.trace.json.gz", ["IDLE"] * 4)
+    _step_trace(pt / "x-TP-1.trace.json.gz", ["IDLE"] * 3 + ["VERIFY"])
+    out = tmp_path / "out"
+    assert D.main(["--trace-dir", str(pt), "--out", str(out)]) == 0
+    d = json.loads((out / "digest.json").read_text())["groups"]["."]
+    assert d["trace"].endswith("TP-1.trace.json.gz") and d["idle_dominated"] is True
+    assert "IDLE-dominated" in (out / "digest.md").read_text()
+
+
+def test_explicit_single_idle_trace_is_kept_and_flagged(tmp_path):
+    p = tmp_path / "pt" / "x-TP-0.trace.json.gz"
+    _step_trace(p, ["IDLE"] * 3)
+    out = tmp_path / "out"
+    assert D.main(["--trace", str(p), "--out", str(out)]) == 0
+    d = next(iter(json.loads((out / "digest.json").read_text())["groups"].values()))
+    assert d["idle_dominated"] is True and d["skipped_idle_ranks"] == []
+
+
 def test_short_name():
     assert D.short_name("_ZN5aiter26cross_device_reduce_1stageIDF16bLi8ELb0EEEvPNS_8R") == "aiter::cross_device_reduce_1stage"
     assert D.short_name("void at::native::reduce_kernel<512, 1>(at::native::ReduceOp<float>)").startswith("at::native::reduce_kernel<512")
