@@ -1,11 +1,6 @@
 export const meta = {
   name: 'kf-mono-lane',
-  description: 'KernelFusion L4 (whole-layer MonoKernel) hand-off, nested ONE level under e2e_workflow.js (kf_mono_mode=true). ' +
-    'step=prep: pick the L4 layer worth a MonoKernel at low concurrency and pack it (scripts/kf_mono.py handoff), then ' +
-    'freeze + independently verify the layer task from that pack (kernel-ut layer-ut.md). step=land: analyze the ' +
-    'MonoKernel hand-back (kf_mono.py analyze) and build the candidate overlay (kf_mono.py apply). The MonoKernel itself ' +
-    'is built by kernel_workflow/layer/layer_author.js, which e2e_workflow.js nests between the two steps; the e2e A/B ' +
-    'and banking stay in e2e_workflow.js.',
+  description: 'KernelFusion L4 (whole-layer MonoKernel) hand-off, nested ONE level under e2e_workflow.js (kf_mono_mode=true). step=prep: pick the L4 layer worth a MonoKernel at low concurrency and pack it (scripts/kf_mono.py handoff), then freeze + independently verify the layer task from that pack (kernel-ut layer-ut.md). step=land: analyze the MonoKernel hand-back (kf_mono.py analyze) and build the candidate overlay (kf_mono.py apply). The MonoKernel itself is built by kernel_workflow/layer/layer_author.js, which e2e_workflow.js nests between the two steps; the e2e A/B and banking stay in e2e_workflow.js.',
   whenToUse: 'Internal: called by e2e_workflow.js with args.step=prep|land. Never calls workflow() (it is already nested).',
   phases: [
     { title: 'Handoff', detail: 'kf_mono.py handoff: L4 candidates x concurrency x expected gain -> KF L4 info pack (+ freeze_plan from-kf dry check)' },
