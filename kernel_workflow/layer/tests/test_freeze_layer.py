@@ -597,5 +597,43 @@ class TopkOutFreezeTest(unittest.TestCase):
             shutil.rmtree(root)
 
 
+class EmptyPythonpathTest(unittest.TestCase):
+    """An image PYTHONPATH with a trailing ':' puts the cwd (= the task dir, vendoring unittest.py) on sys.path."""
+
+    def test_clean_drops_empty_and_dot_entries(self):
+        self.assertEqual(FL._clean_pythonpath("/a::.:/b:"), "/a:/b")
+        self.assertEqual(FL._clean_pythonpath("/a:/b"), "/a:/b")
+        self.assertIsNone(FL._clean_pythonpath(":"))
+        self.assertIsNone(FL._clean_pythonpath(None))
+
+    def test_children_of_a_task_dir_cwd_keep_the_stdlib_unittest(self):
+        import subprocess
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        task, bin_ = os.path.join(d, "task"), os.path.join(d, "bin")
+        os.makedirs(task)
+        os.makedirs(bin_)
+        with open(os.path.join(task, "unittest.py"), "w") as fh:
+            fh.write("raise SystemExit('task unittest.py shadowed the stdlib')\n")
+        child = os.path.join(bin_, "child.py")
+        with open(child, "w") as fh:
+            fh.write("import unittest.mock\n")
+        drv = os.path.join(bin_, "drv.py")
+        with open(drv, "w") as fh:
+            fh.write(textwrap.dedent(f"""\
+                import subprocess, sys
+                sys.path.insert(0, {os.path.join(os.path.dirname(_HERE), "scripts")!r})
+                import freeze_layer
+                freeze_layer._drop_empty_pythonpath()
+                import unittest.mock
+                subprocess.run([sys.executable, {child!r}], check=True)
+            """))
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join([bin_, ""]))
+        bad = subprocess.run([sys.executable, child], cwd=task, env=env, capture_output=True, text=True)
+        self.assertNotEqual(bad.returncode, 0)          # the hazard is real without the fix
+        ok = subprocess.run([sys.executable, drv], cwd=task, env=env, capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

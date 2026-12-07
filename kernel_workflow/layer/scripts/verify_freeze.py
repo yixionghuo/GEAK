@@ -1590,6 +1590,11 @@ def _graph_regime(task, meta):
 
 
 def main(argv=None):
+    try:  # an empty PYTHONPATH entry would put a task-dir cwd (vendored unittest.py) on every leg's sys.path
+        from freeze_layer import _drop_empty_pythonpath
+        _drop_empty_pythonpath()
+    except ImportError:
+        pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--task", required=True)
     ap.add_argument("--static-only", action="store_true")
