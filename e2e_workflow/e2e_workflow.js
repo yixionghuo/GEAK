@@ -3467,17 +3467,18 @@ const KF_KERNEL_SKILL = `${WORKFLOW_DIR}/knowledge/kernel_fusion_skills/fusion-k
 // How to write an L3 MegaKernel: a link the operator replaces with the Mega skill's address or file.
 const KF_MEGA_SKILL = String(A.kf_mega_skill || `${KF_COOPT_DIR}/MEGA_SKILL_LINK.md`);
 // args.kf_mega_mode=true: an L3 MegaKernel region's lane is kernel_lane.js mode=mega on its region UT (region_ut);
-// mode=mega reads the UT itself. args.kf_mega_args (an object) adds mode=mega args, e.g. mega_candidate_timeout_s;
+// mode=mega reads the UT itself. args.kf_mega_args (an object) adds mode=mega args, e.g. mega_directions;
 // only mega_* keys pass, so it cannot override the lane's GPUs, budget or paths.
 const KF_MEGA_MODE = String(A.kf_mega_mode || 'false') === 'true';
 const KF_MEGA_ARGS = Object.fromEntries(Object.entries(A.kf_mega_args && typeof A.kf_mega_args === 'object'
   ? A.kf_mega_args : {}).filter(([k]) => /^mega_/.test(k)));
 const kfMegaLaneArgs = (c, taskDir) => (KF_MEGA_MODE && taskDir && kfMegaN(kfRegionOf(c))
   ? { ...KF_MEGA_ARGS, mode: 'mega', region_ut: taskDir } : {});
-// mode=mega's result is its validated finalist (mega_deliverable). Without one, its best scored candidate that beat
-// the baseline by more than the e2e A/B noise (3%) is offered instead, marked provisional (mega_provisional, kept in
-// the slot candidate, the ledger and the report): the hand-back check and the e2e A/B decide whether it lands.
-// Its own final_patch (the unchanged baseline) is never taken.
+// mode=mega's result is the version its code installed after the final re-measure (mega_deliverable). Without one,
+// a best scored candidate that beat the baseline by more than the e2e A/B noise (3%) is offered instead, marked
+// provisional (mega_provisional, kept in the slot candidate, the ledger and the report), when the lane lists one in
+// mega_candidate_registry; the lean mode=mega lists none, so its lane offers nothing then. Its own final_patch (the
+// unchanged baseline) is never taken.
 function megaLaneResult(r) {
   if (!r || r.mode !== 'mega' || r.mega_deliverable === true) return r;
   const best = (Array.isArray(r.mega_candidate_registry) ? r.mega_candidate_registry : [])
@@ -3490,9 +3491,9 @@ function megaLaneResult(r) {
   return { ...r, final_patch: best.patch, final_speedup: x, final_weighted: x, final_geomean: x,
     mega_provisional: best.id };
 }
-// mode=mega runs on its own modeled clock and re-tests its finalist at the end: fit that clock inside the window
-// the lane may run, leaving room for the e2e A/B that follows, so the reserve never abandons the lane before its
-// finalist is selected and its result can still be A/B'd before Finalize.
+// mode=mega runs until its time budget (wall clock) and re-measures its finalists at the end: fit that budget inside
+// the window the lane may run, leaving room for the e2e A/B that follows, so the reserve never abandons the lane
+// before its finalist is installed and its result can still be A/B'd before Finalize.
 const megaLaneFit = (a) => (a.mode !== 'mega' || !agentxGuardsOn() ? a : { ...a, mega_time_budget_s: Math.max(1800,
   Math.min(Number(a.mega_time_budget_s) || Infinity, Math.floor((searchWindowMs() - agentxAbMs(2)) / 1000) - 600)) });
 
