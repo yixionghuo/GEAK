@@ -831,12 +831,13 @@ const verdict = { gate: 'accepted', ab_complete: true, e2e_delta_pct: 23.99 };
     const calls = [], logs = [];
     const fences = [];
     const fn = new Function('laneWindowShort', 'laneDeadlineArgs', 'workflow', 'laneArgs', 'noteKernelKB',
-      'laneReserveCapMs', 'setTimeout', 'clearTimeout', 'log', 'fenced',
+      'laneReserveCapMs', 'setTimeout', 'clearTimeout', 'log', 'fenced', 'megaLaneFit',
       `${src.slice(rbwStart, rbwEnd)}\nreturn reserveBoundedWorkflow;`)(
       () => short, async () => deadline, (ref, args) => { calls.push(args); return result; },
       (a) => ({ ...a, lane_defaults: true }), (r) => r, () => capMs,
       (cb) => { if (result === NEVER) cb(); return 1; }, () => {}, (m) => logs.push(String(m)),
-      (p, a, l) => p.then((r) => { if (r == null) fences.push([a.kernel_path, l]); return r; }));
+      (p, a, l) => p.then((r) => { if (r == null) fences.push([a.kernel_path, l]); return r; }),
+      (a) => a);   // a non-mega lane's args pass megaLaneFit unchanged
     return { run: () => fn({ scriptPath: 'kernel_lane.js' }, { kernel_path: '/task' }, 'k'), calls, logs, fences };
   };
   const LANE = { final_patch: 'p', final_geomean: 1.2 };

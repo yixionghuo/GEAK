@@ -379,3 +379,59 @@ def test_a_definition_counts_every_binding_that_decides_it_at_import_time(tmp_pa
                              "rebinds": [{"target": "pkg2.b:C.m", "impl_module": "kf_impl", "impl_attr": "f"}]},
                             {"_patched/pkg2.b.py": same})
     assert check["ok"], check["problems"]
+
+
+def test_a_per_candidate_integrate_result_counts_as_the_ab_record(tmp_path):
+    """With CAND_TAG set the integrator may write only integrate_result_<CAND_TAG>.json (GLM-5.2 c40:
+    kf_idx_qk_prep_fused was dropped at validation because no plain integrate_result.json existed)."""
+    run_dir = tmp_path / "e2e_x"
+    ov = make_overlay(run_dir)
+    rec = run_dir / "integrate_kf_c1" / "integrate_result.json"
+    tagged = rec.with_name("integrate_result_c0_kf_c1.json")
+    rec.rename(tagged)
+    check = foc.validate_overlay(ov, "", run_dir)
+    assert check["ok"], check["problems"]
+    # a partial checkpoint for the same overlay does not shadow the complete tagged record
+    rec.write_text(json.dumps({"ab_complete": False, "accepted_overlay": ov}))
+    assert foc.validate_overlay(ov, "", run_dir)["ok"]
+    # only partial records -> still reported as an incomplete A/B
+    tagged.write_text(json.dumps({"ab_complete": False, "accepted_overlay": ov}))
+    assert any("not complete" in p for p in foc.validate_overlay(ov, "", run_dir)["problems"])
+    # a tagged record written inside the overlay is a record, not overlay content
+    first = foc.validate_overlay(ov, "", run_dir)["manifest_sha256"]
+    (Path(ov) / "integrate_result_c0_kf_c1.json").write_text("{}")
+    assert foc.validate_overlay(ov, "", run_dir)["manifest_sha256"] == first
+
+
+def _tagged_overlay_without_accepted_overlay(run_dir, short="gemm_rowmajor_small_m", tag="c0_kf_moe_front_wide_m"):
+    """A CAND_TAG candidate whose A/B record carries short_name/cand_tag/gate but no accepted_overlay:
+    overlay cand_<short>_<tag>, record integrate_result_<tag>.json in the shared candidate dir cand_<short>."""
+    ov = Path(run_dir) / "overlay" / f"cand_{short}_{tag}"
+    ov.mkdir(parents=True)
+    (ov / "sitecustomize.py").write_text("import _kf\n")
+    (ov / "_kf.py").write_text("X = 1\n")
+    cb = Path(run_dir) / "overlay" / f"cand_{short}"
+    (cb / f"cand_{tag}").mkdir(parents=True)
+    summary = cb / f"cand_{tag}" / "bench_summary.json"
+    summary.write_text("{}")
+    return ov, cb / f"integrate_result_{tag}.json", {
+        "short_name": short, "cand_tag": tag, "ab_complete": True, "gate": "accepted",
+        "measurement_evidence": {"cand_summary": str(summary)}}
+
+
+def test_a_record_without_accepted_overlay_counts_by_short_name_and_cand_tag(tmp_path):
+    run_dir = tmp_path / "e2e_f"
+    ov, rec, d = _tagged_overlay_without_accepted_overlay(run_dir)
+    rec.write_text(json.dumps(d))
+    assert foc.validate_overlay(str(ov), "", run_dir)["ok"]
+    rec.write_text(json.dumps({**d, "gate": "stack"}))
+    assert foc.validate_overlay(str(ov), "", run_dir)["ok"]
+    for gate in ("rejected", "incomplete", None):                            # only a gate that carries it forward
+        rec.write_text(json.dumps({**d, "gate": gate}))
+        assert not foc.validate_overlay(str(ov), "", run_dir)["ok"]
+    for other in ({"cand_tag": "c1_other"}, {"short_name": "other"}, {"short_name": ""}):
+        rec.write_text(json.dumps({**d, **other}))
+        assert not foc.validate_overlay(str(ov), "", run_dir)["ok"]
+    # an explicit accepted_overlay still decides, even when short_name/cand_tag would match
+    rec.write_text(json.dumps({**d, "accepted_overlay": str(run_dir / "overlay" / "cand_other")}))
+    assert any("no integrate_result.json" in p for p in foc.validate_overlay(str(ov), "", run_dir)["problems"])

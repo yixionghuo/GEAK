@@ -1,16 +1,16 @@
 export const meta = {
   name: 'kernel-lane',
-  description: 'SINGLE-LANGUAGE kernel optimization worker (Director/TechLead/specialist Engineers) with budget-controlled rounds, independent verification, and integration. Optimizes ONE kernel in ONE language (mode=optimize) or authors a fresh seed then optimizes it (mode=author). This is the worker invoked per lane by the kernel-workflow dispatcher (kernel_workflow.js) and by e2e_workflow; prefer calling kernel-workflow directly unless you specifically want one unchanged lane. Target: AMD Instinct MI-series (CDNA gfx942/gfx950) and the validated RDNA4 product Radeon AI PRO R9700 (gfx1201) — auto-detected on-box; on R9700 use knowledge/amd_rdna4.md (wave32, WMMA). Generic gfx1201 without R9700 identity is not a calibrated target.',
-  whenToUse: 'Internal single-language worker. Prefer the kernel-workflow dispatcher (kernel_workflow.js) as the entry point; invoke this directly only to run one unchanged lane. Pass args.kernel_path (required), args.mode, args.target_language, args.budget, args.gpu_ids, args.gpu_mode, args.gpus_per_job, args.job_gpu_ids, args.task.',
+  description: 'SINGLE-LANGUAGE kernel optimization worker (Director/TechLead/specialist Engineers) with budget-controlled rounds, independent verification, and integration. Optimizes ONE kernel in ONE language (mode=optimize) or authors a fresh seed then optimizes it (mode=author); mode=mega optimizes a multi-rank operator (e.g. an EP MoE layer) with parallel author lanes that persist across rounds, a shared board, and acceptance gates decided in code. This is the worker invoked per lane by the kernel-workflow dispatcher (kernel_workflow.js) and by e2e_workflow; prefer calling kernel-workflow directly unless you specifically want one unchanged lane. Target: AMD Instinct MI-series (CDNA gfx942/gfx950) and the validated RDNA4 product Radeon AI PRO R9700 (gfx1201) — auto-detected on-box; on R9700 use knowledge/amd_rdna4.md (wave32, WMMA). Generic gfx1201 without R9700 identity is not a calibrated target.',
+  whenToUse: 'Internal single-language worker. Prefer the kernel-workflow dispatcher (kernel_workflow.js) as the entry point; invoke this directly only to run one unchanged lane. Pass args.kernel_path (required), args.mode, args.target_language, args.budget, args.gpu_ids, args.gpu_mode, args.gpus_per_job, args.job_gpu_ids, args.task; mode=mega also takes target_guards, regression_floor_by_guard and its mega_* args (see README "Mega mode").',
   phases: [
     { title: 'Setup', detail: 'director builds the isolated eval dir + canonical workspace' },
     { title: 'Author', detail: 'author_engineer writes a fresh optimize-loop seed (only when mode=author); speedup denominator stays the frozen online kernel' },
     { title: 'Analyze', detail: 'tech_lead analyzes kernel + writes roadmap' },
     { title: 'Benchmark', detail: 'benchmark_engineer builds the COMMANDMENT + baseline' },
-    { title: 'Profile', detail: 'profile_engineer classifies the bottleneck' },
+    { title: 'Profile', detail: 'profile_engineer classifies the bottleneck (only with args.profile=on; off by default)' },
     { title: 'Research', detail: 'OPT-IN (args.dra_enabled): researcher fans research questions out in parallel via native WebSearch/WebFetch, writes a ranked-directions brief the planner seeds from' },
     { title: 'WarmStart', detail: 'search the experience KB by canonical id (geak:kernel:*) — the shared service when credentialed, else the on-disk store, brought level with kb_artifacts/ first — for the best curated patch per optimization direction for this (kernel,language,gfx), validate each through the verify gate, adopt the first that passes [warm_start!=off]' },
-    { title: 'Optimize', detail: 'budget loop: tech_lead plans, specialist OR deep_explore engineers optimize, reprofile' },
+    { title: 'Optimize', detail: 'budget loop: tech_lead plans, specialist OR deep_explore engineers optimize, reprofile; mode=mega: tech_lead assigns lanes, deep_engineers advance them in parallel, verify measures, the lane gates' },
     { title: 'Verify', detail: 'each candidate patch independently re-benchmarked' },
     { title: 'Merge', detail: 'integrator combines the round winners' },
     { title: 'Report', detail: 'tech_lead writes the final report + patch' },
@@ -47,7 +47,7 @@ const EXP_ROOT = String(A.exp_root || (WORKFLOW_DIR.replace(/\/[^/]*$/, '') + '/
 
 let EVO = OPTIMIZER === 'evo' ? createEvolution() : null;
 let EVO_FALLBACK = null;   // set when EVO could not start; the lane then runs as the ordinary lane
-const KERNEL_PATH_ORIG = A.kernel_path;
+const KERNEL_PATH_ORIG = A.kernel_path || A.region_ut;   // region_ut: a caller's UT task dir (mode=mega)
 const EXPECTED_GFX = String(A.expected_gfx || '').trim().toLowerCase();
 const EXPECTED_TARGET = String(A.expected_target || '').trim().toLowerCase();
 const EXPECTED_DEVICE_NAME = String(A.expected_device_name || '').trim();
@@ -71,11 +71,56 @@ const GPU_FAMILIES = [
   { name: 'R9700', isa: /^gfx1201$/, isolate: true, matrixCore: 'WMMA' },
   // RDNA 3.5 APUs (Strix Halo is gfx1151). Only a gfx1151 Radeon 8060S has been run.
   { name: 'RDNA 3.5', isa: /^gfx115\d$/, isolate: true, matrixCore: 'WMMA' },
+  // Discrete RDNA3. The workflows accept gfx1100 only as the exact Radeon Pro W7900 (target w7900).
+  { name: 'W7900', isa: /^gfx1100$/, isolate: true, matrixCore: 'WMMA' },
 ];
 const GPU_FAMILY_DEFAULT = { name: 'default', isa: null, isolate: false, matrixCore: 'MFMA' };
 const gpuFamily = (gfx) => GPU_FAMILIES.find((f) => f.isa.test(String(gfx || ''))) || GPU_FAMILY_DEFAULT;
 // ---- end GPU families ----
+if (EXPECTED_TARGET === 'w7900' && EXPECTED_GFX !== 'gfx1100') {
+  throw new Error('expected_target=w7900 requires expected_gfx=gfx1100');
+}
+if (EXPECTED_GFX === 'gfx1100' && EXPECTED_TARGET !== 'w7900') {
+  throw new Error(
+    `expected_gfx=gfx1100 requires expected_target=w7900 (got ${EXPECTED_TARGET || 'none'}): ` +
+    'no other gfx1100 product is validated');
+}
 const BUDGET = parseInt(A.budget != null ? A.budget : 6, 10);
+// Optional hard cap on optimization rounds (0 / absent = no cap, i.e. unchanged behaviour). Budget
+// alone does not bound the round count: the TechLead may spend a budget of 2 as one round of two
+// directions or as two rounds of one, which roughly doubles the wall time.
+const MAX_ROUNDS = (() => {
+  const v = parseInt(A.max_rounds != null ? A.max_rounds : 0, 10);
+  return Number.isFinite(v) && v > 0 ? v : Infinity;
+})();
+// fast_mode (opt-in, for time-boxed runs such as workshops; absent/false = unchanged behaviour):
+//  - after the FINAL round, skip the re-profile and the cross-round memory update; their output
+//    only feeds a next round that will not happen;
+//  - give optimize engineers a wall-clock time box (engineer_minutes, default 6). Engineers stop on
+//    stalled STEPS (role + self_monitoring), not on time, and in practice reach most of their gain
+//    early: on an fp32 GEMM they had ~95% of their final speedup after ~5 min and spent the next
+//    ~20 min on <1%. A workflow script has no clock, so the box is enforced by the engineer reading
+//    `date +%s` -- a firm instruction, not a hard kill.
+const FAST_MODE = String(A.fast_mode != null ? A.fast_mode : 'false').trim().toLowerCase() === 'true';
+const ENGINEER_MINUTES = Math.max(1, parseFloat(A.engineer_minutes != null ? A.engineer_minutes : 6));
+function fastModeEngineerBlock(outDir) {
+  if (!FAST_MODE) return '';
+  const secs = Math.round(ENGINEER_MINUTES * 60);
+  return `
+
+## FAST MODE -- HARD TIME BOX (overrides the "Iterate" step and the self-monitoring stop rules)
+1. Your FIRST command: \`date +%s > ${outDir}/.t0\`
+2. Keep your current best kernel IN KERNEL_PATH (the workspace source file), never only in /tmp or a
+   scratch copy, and re-save best_patch.diff the moment your best improves.
+3. Before starting EACH new experiment run \`echo $(( $(date +%s) - $(cat ${outDir}/.t0) ))\`.
+   If it prints >= ${secs} (${ENGINEER_MINUTES} min), STOP experimenting.
+4. Also STOP when your last 3 benchmarked attempts together improved your best by < 3%, or after
+   3 consecutive attempts that failed correctness or were slower.
+5. Iterate with the quick BENCHMARK command; run FULL_BENCHMARK once, on your final best only.
+6. On STOP: workspace holds the best kernel, CORRECTNESS passes, best_patch.diff is saved AND non-empty
+   (check \`wc -c ${outDir}/best_patch.diff\`; an empty patch is DISCARDED by verify) -> return
+   the worker_result immediately. A correct result on time beats a marginally faster one delivered late.`;
+}
 // Minimum verified geomean improvement over the cumulative best for a round winner to be COMMITTED
 // into the canonical workspace (default 2%). Kept as a knob rather than a hard-coded constant so the
 // gate is tunable per run (e.g. raise it on a noisy box, lower it to bank small compounding wins).
@@ -115,7 +160,11 @@ const DEEP_COST = (() => {
   const v = parseInt(A.deep_cost != null ? A.deep_cost : 2, 10);
   return Number.isFinite(v) && v >= 1 ? v : 2;
 })();
-const GPU_IDS = String(A.gpu_ids != null ? A.gpu_ids : '0');
+// PD gpu_ids `decode:3`: every GPU_ID passed on names the engine again.
+const GPU_IDS_ARG = String(A.gpu_ids != null ? A.gpu_ids : '0').trim();
+const GPU_ENGINE = (/^([\w.-]+):(?=\d)/.exec(GPU_IDS_ARG) || [])[1] || '';
+const onEngine = spec => (GPU_ENGINE && spec ? `${GPU_ENGINE}:${spec}` : spec);
+const GPU_IDS = GPU_ENGINE ? GPU_IDS_ARG.slice(GPU_ENGINE.length + 1) : GPU_IDS_ARG;
 const GPU_LIST = GPU_IDS.split(',').map(s => s.trim()).filter(Boolean);
 // Every GPU consumer gets the WHOLE pool rather than a pinned lane. gpu_lock.sh
 // resolves a comma spec by flocking whichever lane is free AND idle at acquire
@@ -193,12 +242,18 @@ let GPU_POOL = '';
 let GPU_SINGLE = '';
 function applyGpuResource(r) {
   GPU_RESOURCE = r;
-  GPU_JOB = r.jobSpec;
-  GPU_POOL = GPU_JOB || (GPU_MODE === 'pin' ? GPU_LIST[0] : GPU_LIST.join(','));
-  GPU_SINGLE = GPU_JOB || GPU_LIST[0];
+  GPU_JOB = onEngine(r.jobSpec);
+  GPU_POOL = GPU_JOB || onEngine(GPU_MODE === 'pin' ? GPU_LIST[0] : GPU_LIST.join(','));
+  GPU_SINGLE = GPU_JOB || onEngine(GPU_LIST[0]);
 }
 applyGpuResource(resolveGpuRequest(A, GPU_LIST));
-const TASK = A.task || '';
+// A multi-GPU task delivered by the UT module (A22): set after Setup, once the GPU count is final,
+// when that count is above 1 AND the task's own declaration (Setup's task_declaration) says more than
+// one GPU. Only such a job gets the multi-rank prompts, receipts, lease and agent time limits; every
+// other job, single- or multi-GPU, runs exactly as before. UT_TOTAL_S is its whole-UT time limit (s).
+let UT_MR = false;
+let UT_TOTAL_S = 0;
+let TASK = A.task || '';   // mode=mega with region_ut: the UT's own description is added
 const EVAL_DIR_OVERRIDE = A.eval_dir || '';
 const APPLY_TO_ORIGINAL = String(A.apply_to_original != null ? A.apply_to_original : 'false');
 const KERNEL_NAME_HINT = KERNEL_PATH_ORIG.replace(/\/+$/, '').split('/').pop();
@@ -211,7 +266,9 @@ const KERNEL_NAME_HINT = KERNEL_PATH_ORIG.replace(/\/+$/, '').split('/').pop();
 // knowledge base — REFERENCE ONLY (facts/how-to, never decisions; the author always measures regardless). Default:
 // sibling perf_knowledge/ so standalone runs use it too; empty if WORKFLOW_DIR is unset (no behavior change).
 const MODE = String(A.mode != null ? A.mode : 'optimize').trim() || 'optimize';
-const TARGET_LANGUAGE = String(A.target_language != null ? A.target_language : 'triton').trim() || 'triton';
+const MEGA = MODE === 'mega';   // multi-rank operator: MEGA_STRATEGY below (docs/mega/LEAN.md)
+const TARGET_LANGUAGE = String(A.target_language != null ? A.target_language
+  : (MODE === 'mega' ? 'mega' : 'triton')).trim() || 'triton';   // the experience store keys mega entries apart
 const OP_SPEC = A.op_spec || {};
 // When the op will run on the CUDA/HIP-graph-captured decode path (e2e sets op_spec.cuda_graph_safe=true),
 // the isolated oracle alone CANNOT catch a kernel that passes iso but host-syncs or lazily-compiles under
@@ -493,6 +550,12 @@ const SETUP_SCHEMA = obj({
     kind: { type: 'string', enum: ['single', 'fixed', 'scalable', 'unknown'] },
     gpus_per_job: { type: 'number' }, evidence: { type: 'string' },
   }, ['kind']),
+  // What the task itself declares, verbatim from `detect_gpu_requirement.py --declaration <task dir>`
+  // (always run, also when the GPU count is explicit): its GPU count (null = none) and whole-UT limit.
+  task_declaration: obj({
+    required_gpu_count: { type: ['number', 'null'] }, ut_total_s: { type: 'number' },
+    evidence: { type: 'array', items: { type: 'string' } },
+  }, ['required_gpu_count', 'ut_total_s', 'evidence']),
   // DEEP-MODE resume only: populated by the director ONLY when STATE_DIR was provided AND a prior best
   // exists there. Lets a continued wave restore its cumulative speedup + insight/ledger history so it
   // does not re-explore dead directions. Absent (undefined) on a fresh run -> no behavior change.
@@ -502,7 +565,7 @@ const SETUP_SCHEMA = obj({
     ledger: { type: 'array', items: { type: 'object', additionalProperties: true } },
     bottleneck_now: { type: 'string' }, best_per_case: perCase,
   }, []),
-}, ['eval_dir', 'workspace', 'kernel_name', 'device_gfx', 'device_target', 'physical_cu_count']);
+}, ['eval_dir', 'workspace', 'kernel_name', 'device_gfx', 'device_target', 'physical_cu_count', 'task_declaration']);
 
 const AUTHOR_SCHEMA = obj({
   authored: { type: 'boolean' }, target_language: { type: 'string' }, correctness: { type: 'string' },
@@ -708,6 +771,119 @@ const VALIDATE_SCHEMA = obj({
   arbitration_note: { type: 'string' }, final_patch: { type: 'string' },
 }, ['director_verified_speedup_geomean', 'validation_status']);
 
+// ---------------------------------------------------------------------------
+// Multi-rank receipts (A01). In a UT-module multi-GPU task (UT_MR) every rank of the UT times the
+// case, and one merged number hides how the ranks were aligned and which rank set the pace. These
+// variants replace BENCH/REPORT/VALIDATE_SCHEMA only in such a job; any other call still passes
+// the objects above, unchanged. The receipt has the shape of the UT's own GEAK_TIMING_RECEIPT
+// (geak_timing_receipt/v2): {world_size, alignment, cases: {<sig>: {baseline: {ms, rank_ms},
+// current: {ms, rank_ms}}}}; an older multi-rank UT's per_rank_us/step_us/alignment map onto it.
+// ---------------------------------------------------------------------------
+const rankArr = { type: 'array', items: { type: 'number' } };
+// One leg of one case: the merged time (per sample the slowest rank, then the median) + each rank's
+// when the UT reports them (null when it reports only the merged time).
+const rankLeg = obj({ ms: { type: 'number' }, rank_ms: { type: ['array', 'null'], items: { type: 'number' } } }, ['ms']);
+const timingReceipt = {
+  type: ['object', 'null'],
+  properties: {
+    version: { type: 'string' }, world_size: { type: 'number' }, source: { type: 'string' },
+    alignment: { type: ['object', 'null'], additionalProperties: true },
+    cases: { type: 'object', additionalProperties: obj({ baseline: rankLeg, current: rankLeg }, ['baseline']) },
+  },
+  required: ['world_size', 'cases'],
+  additionalProperties: true,
+};
+const perCaseMR = {
+  ...perCase,
+  items: {
+    ...perCase.items,
+    properties: {
+      ...perCase.items.properties,
+      // Each rank's time for this case (ms, rank order) and how the ranks were aligned before every
+      // sample and merged into baseline_ms / optimized_ms.
+      baseline_rank_ms: rankArr, optimized_rank_ms: rankArr,
+      alignment: { type: 'object', additionalProperties: true },
+    },
+  },
+};
+const BENCH_SCHEMA_MR = obj({
+  ...BENCH_SCHEMA.properties,
+  // rank_ms / alignment are REQUIRED but nullable: null says the UT gave no per-rank time or no
+  // alignment method for the case (then reliable=false), instead of one merged time copied per rank.
+  baseline_per_case: { type: 'array', items: obj({
+    name: { type: 'string' }, latency_ms: { type: 'number' },
+    rank_ms: { type: ['array', 'null'], items: { type: 'number' } },
+    alignment: { type: ['object', 'null'], additionalProperties: true },
+  }, ['name', 'latency_ms', 'rank_ms', 'alignment']) },
+  rank_timing_source: { type: 'string' },
+}, [...BENCH_SCHEMA.required, 'reliable']);
+const REPORT_SCHEMA_MR = obj({ ...REPORT_SCHEMA.properties, per_case: perCaseMR, timing_receipt: timingReceipt },
+  REPORT_SCHEMA.required);
+const VALIDATE_SCHEMA_MR = obj({ ...VALIDATE_SCHEMA.properties, per_case: perCaseMR, timing_receipt: timingReceipt },
+  [...VALIDATE_SCHEMA.required, 'timing_receipt']);
+// The consumer check for all three places (Benchmark record, director receipt, lane return). A merged
+// time on every timed case is required; each rank's time and the alignment method are recorded when
+// the UT reports them, and their absence is a note, not a failure (a hand-written UT may report only
+// the merged, slowest-rank time). benchRankGap / receiptGap return the hard gap ('' when none);
+// benchRankNote / receiptNote name what per-rank detail is missing ('' when complete).
+const timeOk = (x) => typeof x === 'number' && Number.isFinite(x) && x > 0;
+const rankTimesOk = (a, ranks) => Array.isArray(a) && a.length === ranks && a.every(timeOk);
+const alignmentOk = (a) => !!a && typeof a === 'object' && !Array.isArray(a) && Object.keys(a).length > 0;
+const legGap = (leg, ranks, what) => !leg || !rankTimesOk(leg.rank_ms, ranks) ? `no per-rank ${what} times`
+  : !timeOk(leg.ms) ? `no merged ${what} time (ms)` : '';
+function benchRankGap(cases) {
+  if (!Array.isArray(cases) || !cases.length) return 'no baseline case was recorded';
+  for (const c of cases) {
+    const name = c && c.name != null ? c.name : '?';
+    if (!c || !timeOk(c.latency_ms)) return `baseline case ${name} has no merged time (latency_ms)`;
+  }
+  return '';
+}
+function benchRankNote(cases, ranks) {
+  const noRanks = [], noAlign = [];
+  for (const c of Array.isArray(cases) ? cases : []) {
+    const name = c && c.name != null ? c.name : '?';
+    if (!c || !rankTimesOk(c.rank_ms, ranks)) noRanks.push(name);
+    if (!c || !alignmentOk(c.alignment)) noAlign.push(name);
+  }
+  return [noRanks.length ? `no per-rank times (rank_ms of ${ranks}) for case(s) ${noRanks.join(', ')}` : '',
+    noAlign.length ? `no alignment method for case(s) ${noAlign.join(', ')}` : ''].filter(Boolean).join('; ');
+}
+function receiptGap(receipt, ranks, needCurrent) {
+  if (!receipt || typeof receipt !== 'object') return 'no timing_receipt';
+  if (Number(receipt.world_size) !== ranks) return `timing_receipt world_size is ${receipt.world_size}, not ${ranks}`;
+  const cases = receipt.cases && typeof receipt.cases === 'object' ? Object.entries(receipt.cases) : [];
+  if (!cases.length) return 'timing_receipt has no timed case';
+  for (const [sig, c] of cases) {
+    if (!c || !c.baseline || !timeOk(c.baseline.ms)) return `case ${sig} has no merged baseline time (ms)`;
+    const cur = c.current || c.candidate;
+    if (needCurrent && (!cur || !timeOk(cur.ms))) return `case ${sig} has no merged candidate time (ms)`;
+  }
+  return '';
+}
+function receiptNote(receipt, ranks, needCurrent) {
+  if (!receipt || typeof receipt !== 'object') return '';
+  const notes = alignmentOk(receipt.alignment) ? [] : ['no alignment method'];
+  const cases = receipt.cases && typeof receipt.cases === 'object' ? Object.entries(receipt.cases) : [];
+  for (const [sig, c] of cases) {
+    if (legGap(c && c.baseline, ranks, 'baseline')) notes.push(`case ${sig}: no per-rank baseline times`);
+    if (needCurrent && legGap(c && (c.current || c.candidate), ranks, 'candidate'))
+      notes.push(`case ${sig}: no per-rank candidate times`);
+  }
+  return notes.join('; ');
+}
+// The Benchmark's complete baseline record in receipt shape: what the lane returns when the director's
+// own receipt is missing or incomplete, so the baseline receipt survives a failed validation.
+function benchReceipt(cases, ranks, source) {
+  return {
+    world_size: ranks,
+    source: `Benchmark baseline_per_case${source ? ` (${source})` : ''}`,
+    alignment: cases[0].alignment ?? null,
+    cases: Object.fromEntries(cases.map((c) => [String(c.name),
+      { baseline: { ms: c.latency_ms, rank_ms: c.rank_ms ?? null } }])),
+  };
+}
+
 // Warm-start resolver output = experience_store.py `resolve` JSON, verbatim.
 const WARMSTART_RESOLVE_SCHEMA = obj({
   read_reason: { type: 'string' }, slug: { type: 'string' },
@@ -772,12 +948,15 @@ const cfg = (o) => Object.entries(o).map(([k, v]) =>
 // terminal API errors to null but NOT an indefinite hang. So bound every agent()
 // call: if it has not returned after AGENT_TIMEOUT_MS, resolve it to null (which
 // every .filter(Boolean)/null-check downstream already tolerates) and let the
-// round proceed. VERY generous default (60min): a true hang never returns, so this only fires on a
+// round proceed. VERY generous default (3h): a true hang never returns, so this only fires on a
 // hang, NEVER on a legitimately-long agent. Inner agents include benchmark/profile/verify that build
-// (hipcc/ninja) and run benches — minutes, well under 60min — plus the LLM-heavy optimize engineers
-// (the ones observed hanging). A too-short bound would kill legit long agents (e.g. a slow rocprof or
-// build), so keep it large. Cache keys (prompt, opts) are unchanged so resume still works. Falls back
-// to raw agent() if setTimeout is unavailable. args.agent_timeout_ms=0 disables.
+// (hipcc/ninja) and run benches, plus the LLM-heavy optimize engineers (the ones observed hanging).
+// On a prepared extract UT one full run takes 20-40 min, so a MOE verify (one run + patch/build/
+// correctness) plus a wait for another lane's GPU lock is ~95 min; a non-weighted UT still runs 3x
+// in benchmark setup (~135 min). 60min killed every such lane (GEAK #606). Keep it under the
+// standalone runtime's 4h spawn backstop (run_workflow.mjs), which must stay the longer of the two.
+// Cache keys (prompt, opts) are unchanged so resume still works. Falls back to raw agent() if
+// setTimeout is unavailable. args.agent_timeout_ms=0 disables.
 // API-FAULT TOLERANCE: a transient API failure (gateway 4xx/5xx, rate-limit, dropped connection, the
 // model API going down mid-run) must NOT crash the whole workflow. agentT retries the call up to
 // AGENT_RETRIES times on a thrown API/agent error, then resolves to null (every .filter(Boolean)/
@@ -787,12 +966,16 @@ const cfg = (o) => Object.entries(o).map(([k, v]) =>
 // (e.g. an auth/header requirement the client doesn't send), retries are exhausted then the run
 // degrades — re-run with Workflow({resumeFromRunId}) once the client/API is fixed; cached agent results
 // make resume cheap.
-const AGENT_TIMEOUT_MS = parseInt(A.agent_timeout_ms != null ? A.agent_timeout_ms : 3600000, 10);
-// Setup agents (director:setup, benchmark_engineer, profile_engineer:baseline) time the stock kernel several
-// times and wait for GPU locks: with several lanes (and whole-group multi-rank UTs) on one pool they need far
-// longer than an optimization agent. Their guard is this one; a guard that fires on them fails the lane.
-const SETUP_AGENT_TIMEOUT_MS = parseInt(A.setup_agent_timeout_ms != null ? A.setup_agent_timeout_ms : 10800000, 10);
+const AGENT_TIMEOUT_MS = parseInt(A.agent_timeout_ms != null ? A.agent_timeout_ms : 10800000, 10);
+// The wait limit agentT applies: AGENT_TIMEOUT_MS, widened after Setup only for a UT-module multi-GPU
+// task (UT_MR) so that an agent's up to 3 full UT runs + 2 fit (Benchmark runs an unweighted UT 3
+// times, a weighted oracle once); 0 (off) stays off. For such a task the limit can exceed the
+// standalone runtime's 4h spawn backstop named above; the backstop then ends the agent first, so
+// start that runtime with --agent-timeout-ms at or above the wait limit the lane logs.
+let AGENT_WAIT_MS = AGENT_TIMEOUT_MS;
 const AGENT_RETRIES = Math.max(1, parseInt(A.agent_retries != null ? A.agent_retries : 4, 10));
+// Labels whose agent the guard gave up on. The agent is still running; stopAfterTimeout() reads this.
+const TIMED_OUT_LABELS = new Set();
 // GEAK-ABLATION-ARMS-v1 (B6): registered mechanical dispatches are folded into the NEXT
 // agent instead of getting an agent of their own. In the historical Qwen3 run the
 // storage-reclaim agent -- whose whole job is to run one fixed bash command -- cost
@@ -1961,6 +2144,9 @@ async function agentT(p, o, route) {
   return r;
 }
 
+// Per-call options (stripped before the agent call): timeout_ms overrides AGENT_TIMEOUT_MS, max_retries
+// overrides AGENT_RETRIES, and timeout_marker makes a timeout return {__agent_timed_out, label} instead of
+// null, for callers that must tell a hang from an empty answer.
 async function agentTCore(p, o) {
   // eikos v2 E1 (Astra re-review #6 — NIT): the router's host dispatch id is threaded as an OPTIONAL 3rd
   // argument and read via `arguments` so this function's declared signature stays two-arg — the in-repo
@@ -1969,22 +2155,27 @@ async function agentTCore(p, o) {
   // non-routed (routing=false calls it with no id), so the recorded timeline event stays byte-identical.
   const dispatchId = arguments.length > 2 ? arguments[2] : null;
   const label = (o && o.label) ? o.label : 'agent';
-  // o.timeout_ms: this call's hung-agent guard (setup agents); never forwarded to agent().
-  const tmo = o && o.timeout_ms > 0 ? o.timeout_ms : AGENT_TIMEOUT_MS;
-  if (o && o.timeout_ms != null) { o = { ...o }; delete o.timeout_ms; }
+  const timeoutMs = Number(o && o.timeout_ms) > 0 ? Number(o.timeout_ms) : AGENT_WAIT_MS;
+  const timeoutMarker = !!(o && o.timeout_marker);
+  const retries = Number(o && o.max_retries) > 0 ? Math.max(1, Number(o.max_retries)) : AGENT_RETRIES;
+  if (o && ('timeout_ms' in o || 'timeout_marker' in o || 'max_retries' in o)) {
+    o = Object.fromEntries(Object.entries(o).filter(([k]) => !['timeout_ms', 'timeout_marker', 'max_retries'].includes(k)));
+  }
   if (ABL_B6 && typeof p === 'string') { const pre = ablDrainPrelude(); if (pre) p = pre + p; }
-  for (let attempt = 1; attempt <= AGENT_RETRIES; attempt++) {
+  for (let attempt = 1; attempt <= retries; attempt++) {
     const ev = tlAgent(p, o, attempt, dispatchId);   // record AT DISPATCH; ok=false until it resolves (dispatch id threaded for receipt-by-id — Astra re-review #6)
     try {
-      if (typeof setTimeout !== 'function' || !(tmo > 0)) {
+      if (typeof setTimeout !== 'function' || !(timeoutMs > 0)) {
         const r0 = await agent(p, o); if (ev && r0) ev.ok = true; return r0;
       }
       let to;
       const guard = new Promise((resolve) => {
         to = setTimeout(() => {
-          log(`  [hung-agent guard] ${label} exceeded ${Math.round(tmo / 60000)}min with no return — resolving null so the round proceeds.`);
-          resolve(null);
-        }, tmo);
+          log(`  [hung-agent guard] ${label} exceeded ${Math.round(timeoutMs / 60000)}min with no return — ` +
+            `${timeoutMarker ? 'returning a timeout marker' : 'resolving null so the round proceeds'}.`);
+          if (!timeoutMarker) TIMED_OUT_LABELS.add(label);
+          resolve(timeoutMarker ? { __agent_timed_out: true, label } : null);
+        }, timeoutMs);
       });
       // A timeout resolves null (returned as-is, no retry). An API/agent error rejects -> caught below.
       const r = await Promise.race([
@@ -1995,11 +2186,11 @@ async function agentTCore(p, o) {
       return r;
     } catch (e) {
       const msg = String(e && e.message ? e.message : e).slice(0, 200);
-      if (attempt < AGENT_RETRIES) {
-        log(`  [api-fault guard] ${label} attempt ${attempt}/${AGENT_RETRIES} hit an API/agent error (${msg}) — retrying so a transient outage doesn't kill the run.`);
+      if (attempt < retries) {
+        log(`  [api-fault guard] ${label} attempt ${attempt}/${retries} hit an API/agent error (${msg}) — retrying so a transient outage doesn't kill the run.`);
         continue;
       }
-      log(`  [api-fault guard] ${label} still failing after ${AGENT_RETRIES} attempts (${msg}) — resolving null so the workflow degrades gracefully instead of exiting.`);
+      log(`  [api-fault guard] ${label} still failing after ${retries} attempts (${msg}) — resolving null so the workflow degrades gracefully instead of exiting.`);
       return null;
     }
   }
@@ -2011,12 +2202,60 @@ async function agentTCore(p, o) {
 // recovery dispatch — are gone under ABORT-AND-QUARANTINE). Nothing else needs a non-routed guaranteed
 // dispatch, so the helper would be dead code.
 
+// LANE STOP. A null from agentT does not stop the agent: a timed-out benchmark_engineer kept its UT
+// runs on the GPU for 2+ hours after its lane had failed, and the retried lane timed out waiting for
+// that GPU (GEAK #606). So before the lane ENDS on an agent that returned nothing, it stops everything
+// still running under its EVAL_DIR and blocks gpu_lock.sh there (scripts/stop_lane_work.py). Only on
+// lane-ending paths: the stop file blocks every later GPU command under EVAL_DIR. Non-fatal.
+// The standalone runtime exposes a host hook that bypasses the saturated agent queue. Native
+// Workflow hosts without that capability retain the best-effort, one-command agent fallback.
+const STOP_LANE_SCHEMA = obj({ ok: { type: 'boolean' }, blocked: { type: 'boolean' },
+  stopped: { type: 'array', items: { type: 'object', additionalProperties: true } },
+  survivors: { type: 'array', items: { type: 'object', additionalProperties: true } } },
+  ['ok', 'blocked', 'stopped', 'survivors']);
+async function stopLaneWork(evalDir, reason, phaseName) {
+  if (!evalDir) return null;
+  let r;
+  if (typeof agent.stopLaneWork === 'function') {
+    try {
+      r = await agent.stopLaneWork(evalDir, reason);
+    } catch (e) {
+      log(`  [lane-stop] ${reason}: host cleanup failed (${String(e)}; NON-FATAL).`);
+      return null; // Do not fall back into the queue we are trying to unblock.
+    }
+  } else {
+    const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+    const cmd = `python3 ${q(`${WORKFLOW_DIR}/scripts/stop_lane_work.py`)} --eval-dir ${q(evalDir)} --block --reason ${q(reason)}`;
+    r = await agentT(
+      'You are the kernel lane\'s GPU release step. Run EXACTLY this command, once, and return its JSON ' +
+      'stdout verbatim as StructuredOutput. It stops only processes inside this lane\'s EVAL_DIR and never ' +
+      'signals your own shell or its ancestors. Do not edit it, retry it, or act on what it reports; a ' +
+      'non-zero exit is a valid answer, so return what it printed.\n```bash\n' + cmd + '\n```',
+      { phase: phaseName, label: 'stop:lane', schema: STOP_LANE_SCHEMA });
+  }
+  if (!r) { log(`  [lane-stop] ${reason}: the stop step returned nothing (NON-FATAL).`); return null; }
+  const n = Array.isArray(r.stopped) ? r.stopped.length : 0;
+  const left = Array.isArray(r.survivors) ? r.survivors.length : 0;
+  log(`  [lane-stop] ${reason}: stopped ${n} process(es) under ${evalDir}${left ? `, ${left} still up` : ''}; gpu_lock.sh ${r.blocked ? 'blocked' : 'NOT blocked'} there.`);
+  return r;
+}
+
+// The same release when the lane carries on without a timed-out agent (engineer, verify, integrate):
+// stop and block only that agent's own dir, so the next round does not queue behind its GPU work.
+// `dir` must be where the agent runs gpu_lock.sh, and nothing the lane still needs may run under it.
+async function stopAfterTimeout(r, label, dir, phaseName) {
+  if (r == null && TIMED_OUT_LABELS.delete(label)) await stopLaneWork(dir, `${label} timed out`, phaseName);
+  return r;
+}
 
 // ---------------------------------------------------------------------------
 // WALL-CLOCK DEADLINE (opt-in; absent => byte-identical to a build without it).
 //   DEADLINE_EPOCH  unix seconds after which NO new optimization round may start.
 //   NO_STOP_S       while more than this many seconds remain, the TechLead may not end the run on
 //                   its own convergence gates; it gets exactly one forced re-plan.
+//   ROUND_TAIL_S    seconds a round in flight at the deadline may run past it before the caller
+//                   needs the lane back. Set, a round starts only if the longest finished round
+//                   would end within it. Absent, any round may start before the deadline.
 // In CODE and not in the caller's prose because the prose version was measured: a "fixed 4h window
 // per kernel" comparison whose window had no implementation anywhere realised 1.55h to 15.22h, a
 // 9.81x spread, and the comparison it existed to make was void. The loop below is
@@ -2034,6 +2273,19 @@ const NO_STOP_S = Math.max(0, parseInt(A.no_stop_s != null ? A.no_stop_s : 900, 
 // Not 1: the refusal must scale with the window, or a long budget is handed back early.
 // Not unbounded: a role that truly cannot name a direction would spend the window planning.
 const MAX_FORCED_REPLANS = Math.max(1, parseInt(A.max_forced_replans != null ? A.max_forced_replans : 6, 10));
+const ROUND_TAIL_S = (() => {
+  const v = parseInt(A.round_tail_s != null ? A.round_tail_s : -1, 10);
+  return Number.isFinite(v) && v >= 0 ? v : null;
+})();
+let longestRoundS = 0;
+let preRoundLeftS = null;
+// Takes each pre-round clock read: the gap between two reads is the round between them. True when a
+// round started now would outlast ROUND_TAIL_S past the deadline at the longest finished round's pace.
+function roundWouldOutlastTail(leftS) {
+  if (Number.isFinite(leftS) && preRoundLeftS != null) longestRoundS = Math.max(longestRoundS, preRoundLeftS - leftS);
+  preRoundLeftS = Number.isFinite(leftS) ? leftS : null;
+  return ROUND_TAIL_S != null && Number.isFinite(leftS) && leftS + ROUND_TAIL_S < longestRoundS;
+}
 const CLOCK_SCHEMA = { type: 'object', properties: { epoch: { type: 'number' } },
                        required: ['epoch'], additionalProperties: true };
 let deadlineHit = false;
@@ -2267,23 +2519,52 @@ function expertSkillsBlock(role) {
     `A/B vs the oracle, never reducing a result below the measured baseline.`;
 }
 
-// Appended to every role prompt only for multi-GPU jobs, so single-GPU prompts are unchanged.
+// Appended to every role prompt only for multi-GPU jobs, so single-GPU prompts are unchanged. A
+// UT-module multi-GPU task (UT_MR, known after Setup) gets the UT's own rules and its whole-UT limit
+// as the lease run timeout; every other multi-GPU job, and Setup itself, gets the original text.
+// The UT block does not repeat the original's "never background a lease": the roles start a long UT
+// run in the background and poll it (one Bash call is killed after 10 min), so it says where the
+// lease call goes in that recipe. A background command line that names a launcher (torchrun) matches
+// gpu_lease.py's leaked-worker signature once its shell is gone, hence the script file for that case.
 function multiGpuBlock(role) {
   if (!GPU_JOB) return '';
   const n = GPU_RESOURCE.gpusPerJob;
+  if (!UT_MR) {
+    return `\n\n## Multi-GPU job (GPUS_PER_JOB=${n})\n` +
+      `Every GPU command of this op needs ${n} GPUs. \`GPU_ID\` is the group spec \`${GPU_JOB}\`: one ` +
+      `\`gpu_lock.sh $GPU_ID <cmd>\` holds the whole group for the whole command and sets ` +
+      `HIP_VISIBLE_DEVICES to the leased ids, so start every rank inside that one call (e.g. ` +
+      `\`torchrun --nproc_per_node=${n} ...\`). Never call gpu_lock.sh from inside a leased command (it is ` +
+      `rejected) and never background a lease (\`&\`, nohup). A leased command is killed after ` +
+      `GEAK_GPU_RUN_TIMEOUT seconds (default 900); export a larger value for long runs such as a cold ` +
+      `JIT build. Leases on the same GPUs serialize, so put the arms you compare into one run.`;
+  }
   return `\n\n## Multi-GPU job (GPUS_PER_JOB=${n})\n` +
     `Every GPU command of this op needs ${n} GPUs. \`GPU_ID\` is the group spec \`${GPU_JOB}\`: one ` +
     `\`gpu_lock.sh $GPU_ID <cmd>\` holds the whole group for the whole command and sets ` +
-    `HIP_VISIBLE_DEVICES to the leased ids, so start every rank inside that one call (e.g. ` +
-    `\`torchrun --nproc_per_node=${n} ...\`). Never call gpu_lock.sh from inside a leased command (it is ` +
-    `rejected) and never background a lease (\`&\`, nohup). A leased command is killed after ` +
-    `GEAK_GPU_RUN_TIMEOUT seconds (default 900); export a larger value for long runs such as a cold ` +
-    `JIT build. Leases on the same GPUs serialize, so put the arms you compare into one run.`;
+    `HIP_VISIBLE_DEVICES to the leased ids, so start every rank inside that one call. This UT starts ` +
+    `its own rank processes: run python3 unittest.py directly; do not wrap it in torchrun or another ` +
+    `multi-process launcher. (Only a test whose own documented command is a launcher, e.g. ` +
+    `\`torchrun --nproc_per_node=${n} ...\` in its config, keeps that command.) Never call gpu_lock.sh ` +
+    `from inside a leased command (it is rejected) and never background anything inside one: the lease ends ` +
+    `with its command. When a role step tells you to start a long UT run in the background and poll, put the ` +
+    `whole \`gpu_lock.sh $GPU_ID <cmd>\` call inside that \`nohup bash -c '...'\` and wait for its \`UT_EXIT=\` ` +
+    `line before the next GPU command and before you return. (For a launcher command, write the call into a ` +
+    `script file and background that file: a background command line that names torchrun is reaped as a ` +
+    `leaked worker.) A leased command is killed after GEAK_GPU_RUN_TIMEOUT seconds, and this job's limit is the ` +
+    `UT's whole-run limit, ${UT_TOTAL_S} s: prefix every \`gpu_lock.sh\` and \`profile_kernel.sh\` ` +
+    `call with \`GEAK_GPU_RUN_TIMEOUT=${UT_TOTAL_S}\` (the COMMANDMENT's GPU commands carry the same ` +
+    `prefix). Leases on the same GPUs serialize, so put the arms you compare into one run.`;
 }
 
+// mode=mega reads a role file, then its short mode=mega fragment (each section replaces the same-named one).
+const MEGA_ROLES = new Set(['tech_lead', 'deep_engineer', 'verify_engineer', 'benchmark_engineer',
+  'update_experience']);
 function roleAgent(role, phase, intro, inputs) {
+  const file = `${WORKFLOW_DIR}/roles/${role}.md` + (MEGA && MEGA_ROLES.has(role)
+    ? `, then ${WORKFLOW_DIR}/roles/_fragments/${role}_mega.md (its sections replace the same-named ones)` : '');
   const base = `You are the ${role}. PHASE=${phase}.
-First Read ${WORKFLOW_DIR}/roles/${role}.md and follow its instructions for PHASE=${phase}.
+First Read ${file} and follow its instructions for PHASE=${phase}.
 Read any knowledge files it points you to under ${WORKFLOW_DIR}/knowledge/.
 Do all filesystem/shell work yourself (Bash/Read/Write). ${intro}
 
@@ -2292,6 +2573,542 @@ ${cfg(inputs)}
 
 Return ONLY the structured JSON the role file specifies (a StructuredOutput tool is forced).`;
   return base + expertSkillsBlock(role) + multiGpuBlock(role);
+}
+
+// ===========================================================================
+// mode=mega (docs/mega/LEAN.md). The model does the work; the lane keeps what a single session cannot keep
+// for itself: lanes that persist across rounds (a registry + STATE), a shared board, independent measurement,
+// and acceptance gates decided here in code. Phases are the lane's own multi-GPU (UT_MR) path.
+// ===========================================================================
+const STR = { type: 'string' };
+const NUM_N = { type: ['number', 'null'] };
+const BOOL = { type: 'boolean' };
+const STRS = { type: 'array', items: STR };
+const ROWS = { type: 'array', items: { type: 'object', additionalProperties: true } };
+const argList = (v) => (Array.isArray(v) ? v : String(v || '').split(','))
+  .map((s) => String(s).trim()).filter(Boolean);
+const TARGET_GUARDS = argList(A.target_guards);
+const MEGA_FLOORS = A.regression_floor_by_guard && typeof A.regression_floor_by_guard === 'object'
+  ? { ...A.regression_floor_by_guard } : {};   // region_ut may fill it (below the block)
+// Width: independent full trajectories (one Claude session each on the whole operator), sized to what the 8-GPU
+// measurement can carry; they share a board and may take each other's code. The framework never decomposes the task.
+const MEGA_K = Math.max(1, parseInt(A.mega_directions || 2, 10) || 1);               // lanes per round
+// Investment floor; a deadline_epoch run passes a large budget and lets time end it.
+const MEGA_MIN_ATTEMPTS = Math.max(0,
+  parseInt(A.mega_lane_min_attempts != null ? A.mega_lane_min_attempts : 6, 10) || 0);
+const MEGA_TURN_S = Math.max(600, Number(A.mega_turn_s || 10800));                    // round window: one long session
+// Round 1 may be wider and shorter (several different designs, then the evidence picks): MoE runs drew
+// 1.52/1.43/1.39x one-launch results from two lanes each; Together's ensembles beat single trajectories.
+const MEGA_K1 = Math.max(1, parseInt(A.mega_directions_r1 || 0, 10) || MEGA_K);
+const MEGA_TURN_S1 = Math.max(600, Number(A.mega_turn_s_r1 || MEGA_TURN_S));
+const megaTurn = (r) => (r === 1 ? MEGA_TURN_S1 : MEGA_TURN_S);
+const MEGA_RESERVE_S = Math.max(600, Number(A.mega_final_reserve_s || 2700));
+const MEGA_PAIRS = Math.max(4, parseInt(A.mega_pairs || 4, 10) || 4);
+const MEGA_CONTROL = A.positive_control && typeof A.positive_control === 'object' ? A.positive_control
+  : { how: 'a calibrated device-side delay inside the measured span on every rank',
+    expected_pct_lo: -9, expected_pct_hi: -4 };
+// lane: {id, parent*, tree, head, attempts, author_score, sent, score, verified_head, note, next, closed, seed}
+// ladder: launches -> the best valid {lane, head, score, beats, per_case}
+let stopReason = null, megaLanes = [], megaBest = null, megaLadder = {};
+let megaBaseLaunches = {};
+const megaBoard = () => `${EVAL_DIR}/board.md`;
+const megaGpus = () => GPU_JOB || GPU_SINGLE;
+const megaNum = (x) => (Number.isFinite(Number(x)) && Number(x) > 0 ? Number(x) : null);
+const megaLaunch = (x) => megaNum((String(x ?? '').match(/\d+/) || [])[0]);   // verify may write "7 (+1 memcpy)"
+// The deliverable = the editable paths (Analyze's modifiable_files, globs and placeholders such as
+// "pkg/<new modules>" cut to their directory) plus files a head adds beside an editable file (a new kernel
+// module; attn 12-10: all three finalists failed the final import without theirs); dev files elsewhere are
+// not judged or shipped. mega_ab.py --only applies the same rule.
+const megaEditable = () => [...new Set(((analysis && analysis.modifiable_files) || [])
+  .map((x) => String(x).split(/\s/)[0])
+  .map((x) => (/[*?[<{]/.test(x) ? x.slice(0, x.search(/[*?[<{]/)).replace(/[^/]*$/, '') : x).replace(/\/+$/, ''))
+  .filter((x) => x && !/^\.*$/.test(x) && !x.startsWith('/') && !x.includes('..')))];
+const megaNear = () => [...new Set(megaEditable().map((x) => x.replace(/\/?[^/]*$/, '')).filter(Boolean))];
+// Shell: the deliverable diff a..b (editable paths, then files added beside them).
+const megaDelivDiff = (git, a, b) => { const ed = megaEditable().map(shq).join(' ');
+  const near = megaNear().map(shq).join(' '), ex = megaEditable().map((x) => shq(`:(exclude)${x}`)).join(' ');
+  return `{ ${git} diff --no-renames --binary ${a} ${b} -- ${ed}; ${near ? `${git} diff --no-renames --binary ` +
+    `--diff-filter=A ${a} ${b} -- ${near} ${ex}; ` : ''}}`; };
+const megaMedian = (v) => {
+  const s = [...v].sort((a, b) => a - b), m = s.length >> 1;
+  return s.length ? (s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2) : null;
+};
+const megaTable = () => megaLanes.map(({ id, parent, tree, head, attempts, author_score, score, launches, closed,
+  note, next, valid, valid_n }) => ({ lane_id: id, parent, tree, head, attempts, author_score,
+  verified_score: score, launches, closed: !!closed, note, next,
+  best_valid: valid ? { score: valid, launches: valid_n } : null }));
+// Memory is the lane's experience store (WarmStart read, update_experience + experience write at the end):
+// stored versions of this operator become seed lanes verified here like any head, so a repeated task starts at
+// its best known version; the learned cards and the multi-GPU fusion method cards are optional reading.
+let megaKbSeeds = [], megaSeedChecks = [], megaDelivered = {};
+// Headroom: the lead's lower bound for the target case (bytes / bandwidth or compute, with its basis); every
+// verified speedup is reported as the share of that floor it reaches, so a run shows whether more work can pay.
+let megaFloor = null;
+const megaFloorPct = (score) => {
+  const c = megaFloor && (BASELINE_PER_CASE || []).find((r) => r && r.name === megaFloor.case);
+  return c && c.latency_ms > 0 && score > 0 ? Math.round((100 * megaFloor.us * score) / (1000 * c.latency_ms)) : null;
+};
+const megaFloorNote = (score) => { const p = megaFloorPct(score);
+  return p == null ? '' : ` ${p}% of the floor (${megaFloor.us} us on ${megaFloor.case}: ${megaFloor.basis}).`; };
+// Without deadline_epoch mega keeps its own deadline (set at round 1); the lane's DEADLINE_EPOCH is not touched.
+const MEGA_BUDGET_S = Math.max(3600, parseInt(A.mega_time_budget_s || 28800, 10) || 28800);
+let megaDeadline = DEADLINE_EPOCH;
+const megaEpoch = async (tag) => Number(String(((await megaRun('date +%s', tag)) || {}).out || '').trim()) || 0;
+const megaLeft = async (tag) => {
+  if (DEADLINE_EPOCH) return secondsLeft(tag);
+  const t = megaDeadline ? await megaEpoch(`clock ${tag}`) : 0;
+  return t ? megaDeadline - t : Infinity;
+};
+// Knowledge = this operator's own stored versions only (seed lanes, verified in the run, so they cannot lower the
+// delivery); prose cards showed no measured gain across four cases on two GPUs and are not given.
+// The store groups entries by direction; mode=mega labels them by launch count, one best entry per rung.
+const megaDirection = (n) => (n ? `mega-${n}-launch` : '');
+// The fewest launches with a verified stone.
+const megaFrontier = () => Math.min(Infinity, ...Object.keys(megaLadder).map(Number));
+
+// Noise for gate and calibration: 3x the median null deviation; one odd 8-rank run (MoE 2026-12: 54%, 8.2%)
+// decides nothing.
+const megaNoise = (devs) => 3 * (megaMedian(devs.map(Math.abs)) || 0);
+// The measurement sees a known change: the control's median is in its band and at least 3 in 4 control pairs lie
+// below the null arm's lower quartile (a rank separation). The 3x-noise bar is the gate's, not this check's: on a
+// busy 8-rank box (MoE v10k, 12-09) a clean -5.2% control (12/12 below every null quartile) failed it and the run
+// stopped with 1.4-1.5x one-launch heads unverified.
+function megaCalibrated(pc) {
+  const ctrl = (pc && pc.control_pairs_pct || []).map(Number).filter(Number.isFinite);
+  const nul = (pc && pc.null_pairs_pct || []).map(Number).filter(Number.isFinite).sort((a, b) => a - b);
+  const med = megaMedian(ctrl), q1 = nul[Math.floor((nul.length - 1) / 4)];
+  const inBand = med >= Number(MEGA_CONTROL.expected_pct_lo) && med <= Number(MEGA_CONTROL.expected_pct_hi);
+  return ctrl.length >= 4 && nul.length >= 4 && inBand && ctrl.filter((x) => x < q1).length >= 0.75 * ctrl.length;
+}
+
+// Precision in code, from errors the script read (mega_ab.py --err): per case and output the candidate's error may
+// exceed the baseline's by mega_error_ratio or 5% of the task's tolerance, the wider (agents judged it both ways).
+const MEGA_ERR_RATIO = Math.max(1, Number(A.mega_error_ratio || 1.25));
+const megaErrArgs = () => Object.entries((bench && bench.ab_err) || {}).map(([k, v]) => ` --err ${shq(`${k}=${v}`)}`)
+  .join('');
+function megaAccuracyFail(rows) {
+  if (!megaErrArgs()) return '';   // the UT reports no per-arm error: its own tolerance is the rule
+  const ok = (rows || []).filter((x) => Number.isFinite(Number(x.base)) && Number.isFinite(Number(x.cand)));
+  const lim = (b) => Math.max(b * MEGA_ERR_RATIO, b + (Number(bench.ab_err_tol) > 0 ? 0.05 * bench.ab_err_tol : 1e-4));
+  const bad = ok.find((x) => Number(x.cand) > lim(Number(x.base)));
+  return !ok.length ? 'no error rows' : bad ? `${bad.case} ${bad.output} ${bad.cand}/${bad.base}` : '';
+}
+
+// Acceptance (evidence in, verdict out): correctness, rules, precision, graph replay, a target win beyond the noise,
+// floors, launches.
+function megaGate(ver, pairsNeeded) {
+  if (!ver) return { pass: false, why: 'no verify result' };
+  if (says(ver.constraints, 'fail')) return { pass: false, why: 'task rule broken' };
+  if (!says(ver.correctness, 'pass')) return { pass: false, why: 'correctness' };
+  if (megaAccuracyFail(ver.accuracy)) return { pass: false, why: `precision ${megaAccuracyFail(ver.accuracy)}` };
+  if (says(ver.graph_replay, 'fail')) return { pass: false, why: 'graph replay' };
+  const pairs = Array.isArray(ver.pairs) ? ver.pairs : [];
+  const cases = [...new Set(pairs.map((p) => String(p.case)))];
+  const target = TARGET_GUARDS[0] || cases[0];
+  const ratios = (c) => pairs.filter((p) => String(p.case) === c && megaNum(p.base_ms) && megaNum(p.cand_ms))
+    .map((p) => p.base_ms / p.cand_ms);
+  const noise = megaNoise((ver.null_pairs || []).filter((p) => megaNum(p.a_ms) && megaNum(p.b_ms))
+    .map((p) => p.a_ms / p.b_ms - 1));
+  if (!(ver.null_pairs || []).length) return { pass: false, why: 'no null pairs' };
+  for (const l of ver.launches || []) {
+    const base = megaLaunch(megaBaseLaunches[l.case]) || megaLaunch(l.base) || Infinity;
+    if (base < megaLaunch(l.cand)) return { pass: false, why: `${l.case}: ${l.cand} launches` };
+  }
+  const t = ratios(target);
+  const per_case = cases.map((c) => ({ name: c, speedup: megaMedian(ratios(c)), pairs: ratios(c).length }));
+  const score = megaMedian(t);
+  if (t.length < pairsNeeded) return { pass: false, why: `${t.length}/${pairsNeeded} target pairs`, score, per_case };
+  const won = t.filter((r) => r > 1).length, v = { valid: true, score, per_case };   // valid: correct, any speed
+  if (!(score > 1 + noise) || won < t.length - Math.floor(t.length / 5)) {   // one pair in 5 may lose
+    return { ...v, pass: false, why: `target ${won}/${t.length} won, median vs 1+${noise.toFixed(4)}` };
+  }
+  for (const [c, f] of Object.entries(MEGA_FLOORS)) {
+    if ((megaMedian(ratios(c)) ?? Infinity) < Number(f)) return { ...v, pass: false, why: `${c} below floor ${f}` };
+  }
+  return { ...v, pass: true, why: '', noise };
+}
+
+const MEGA_PLAN_SCHEMA = obj({ lanes: { type: 'array', items: obj({ lane_id: STR, parent: STR, from_rung: NUM_N,
+  goal: STR, rewind_to: STR }, ['lane_id', 'goal']) }, close: STRS, stop: BOOL, reasoning: STR,
+  floor: obj({ case: STR, memory_us: NUM_N, compute_us: NUM_N, comm_us: NUM_N, basis: STR }) }, ['lanes']);
+const MEGA_AUTHOR_SCHEMA = obj({ lane_id: STR, tree: STR, head: STR, correctness: STR, author_score: NUM_N,
+  per_case: ROWS, launches: NUM_N, note: STR, next: STR }, ['lane_id', 'tree', 'head', 'correctness']);
+const MEGA_VERIFY_SCHEMA = obj({ correctness: STR, constraints: STR, pairs: ROWS, null_pairs: ROWS, launches: ROWS,
+  graph_replay: STR, error_check_out: STR, notes: STR }, ['correctness', 'pairs']);
+const megaState = () => ({ lanes: megaLanes, best: megaBest && megaBest.id, base_launches: megaBaseLaunches,
+  ladder: megaLadder, floor: megaFloor });
+// The positive control runs beside round 1 (25 of 34 min before the first author on MoE); a failed one accepts
+// nothing.
+let megaCal = null;
+const megaCalOk = async () => !!megaCal && megaCalibrated(((await megaCal) || {}).positive_control);
+
+// Independent measurement of one head; the gate decides. A later, lower result never replaces a higher one.
+async function megaCheck(l, head, round) {
+  if (!(await megaCalOk())) return;
+  const out = `${EVAL_DIR}/round_${round}/${l.id}/verify_${head.slice(0, 7)}`;
+  let ver, ab = megaScripted() ? await megaScript(l, head, out, MEGA_PAIRS, `mega:ab r${round} ${l.id}`) : undefined;
+  if (megaUnread(ab)) ab = undefined;
+  if (ab !== undefined) {   // the script measures the deliverable; verify adds launches, replay, rules
+    const v = ab && ab.correctness === 'pass' &&
+      await megaVerify(l, head, out, 0, `mega:verify r${round} ${l.id}`, true);
+    ver = ab && { ...(v || {}), correctness: v ? ab.correctness : 'fail', pairs: ab.pairs, null_pairs: ab.null_pairs,
+      accuracy: ab.accuracy };
+  } else {
+    ver = await megaVerify(l, head, out, MEGA_PAIRS, `mega:verify r${round} ${l.id}`);
+    if (ver && megaErrArgs()) ver.accuracy = ((await megaChecked(ver.error_check_out, `${out}/err.out`, l.id)) || {})
+      .accuracy;
+  }
+  const g = megaGate(ver, MEGA_PAIRS);
+  if (g.pass && megaScripted()) megaAb[head] = ver;   // the final tops it up
+  log(`Mega r${round}: ${l.id} ${head.slice(0, 7)} author ${l.sent}x, ` +
+    `verify ${g.score ? g.score.toFixed(4) : '-'}x ${g.pass ? 'PASS' : `fail (${g.why})`}.`);
+  // launches per call per rank
+  const n = Math.max(0, ...(ver && ver.launches || []).map((x) => megaLaunch(x.cand) || 0)) || null;
+  if (g.valid && n && !(megaLadder[n] && megaLadder[n].score >= g.score)) {
+    megaLadder[n] = { lane: l.id, head, score: g.score, beats: g.pass, per_case: g.per_case };
+  }
+  if (g.pass && !(l.score >= g.score)) Object.assign(l, { score: g.score, per_case: g.per_case, verified_head: head });
+  if (g.valid && n && (!l.valid_n || n < l.valid_n || (n === l.valid_n && g.score > l.valid))) {   // lowest rung
+    Object.assign(l, { valid: g.score, valid_n: n });
+  }
+}
+const megaOnly = () => (megaEditable().length   // the deliverable: base + the head's changes under the editable paths
+  ? ` --base-rev $(git -C ${CANONICAL} rev-parse HEAD) --only ${shq(megaEditable().join(','))}` : '');
+// Correctness on both trees with every output's error read by the script (verify runs it as its correctness step).
+const megaErrCmd = (l, head, out) => `mkdir -p ${out} && cd ${EVAL_DIR}/baseline && bash ${WORKFLOW_DIR}/scripts/` +
+  `gpu_lock.sh ${megaGpus()} python3 ${WORKFLOW_DIR}/scripts/mega_ab.py --cand-tree ${l.tree} --cand-head ${head} ` +
+  `--perf true --correct ${shq(bench.ab_correct_cmd)} --pairs 0 --nulls 0 --scratch ${out}/err${megaOnly()}` +
+  `${megaErrArgs()} | tee ${out}/err.out`;
+function megaVerify(lane, head, outDir, pairs, label, timed = false) {
+  return agentT(roleAgent('verify_engineer', 'verify', `Measure lane ${lane.id} at ${head}.`, {
+    ...(timed ? { TIMED_BY_SCRIPT: 'true' } : megaErrArgs() ? { ERROR_CHECK: megaErrCmd(lane, head, outDir) } : {}),
+    TASK, CAND_TREE: lane.tree, CAND_HEAD: head, BASELINE_TREE: `${EVAL_DIR}/baseline`, PAIRS: pairs,
+    OUTPUT_DIR: outDir, TARGET_GUARDS, BASELINE_PER_CASE, GPU_ID: megaGpus(),
+    GPUS_PER_JOB: String(GPU_RESOURCE.gpusPerJob), SKILL_DIR: WORKFLOW_DIR, COMMANDMENT, EDITABLE: megaEditable(),
+  }), { phase: 'Verify', label, schema: MEGA_VERIFY_SCHEMA, timeout_ms: 2 * MEGA_TURN_S * 1000,
+    timeout_marker: true });
+}
+
+// Timing comes from a fixed script running the task's own UT on the deliverable in one lease (scripts/mega_ab.py),
+// not an agent's report; a checksum guards the transcription. A head verified this way gets only its verify's pairs
+// again at the final, pooled with them (MoE 12-10: a full 2x re-measure took 1 h); a fresh half still checks the
+// pick (the best of many verifies is biased high). Without the script the final is an agent verify, 2x the pairs.
+const shq = (x) => `'${String(x).replace(/'/g, "'\\''")}'`;
+const megaAb = {};   // head -> its passing verify, timed by the script
+let megaNoAb = false;   // the script read no timing from the UT (MoE 12-10: no ab_regex, 1 h for 0 pairs)
+const megaScripted = () => !!(bench && bench.ab_perf_cmd) && !megaNoAb;
+const megaUnread = (j) => { if (!j || j.correctness !== 'pass' || (j.pairs || []).length) return false;
+  log('Mega: the A/B script read no timing lines from the UT (ab_regex?); verify measures instead.');
+  return (megaNoAb = true); };
+async function megaScript(l, head, out, pairs, label) {
+  const r = await megaRun(`mkdir -p ${out} && cd ${EVAL_DIR}/baseline && GEAK_GPU_RUN_TIMEOUT=7200 ` +
+    `bash ${WORKFLOW_DIR}/scripts/gpu_lock.sh ${megaGpus()} python3 ${WORKFLOW_DIR}/scripts/mega_ab.py ` +
+    `--cand-tree ${l.tree} --cand-head ${head} --perf ${shq(bench.ab_perf_cmd)} ` +
+    `--correct ${shq(bench.ab_correct_cmd || '')} --pairs ${pairs} --scratch ${out}/ab${megaOnly()}` +
+    `${bench.ab_regex ? ` --regex ${shq(bench.ab_regex)}` : ''}` +
+    `${megaErrArgs()} | tee ${out}/ab.out`, label);
+  return megaChecked(r && r.out, `${out}/ab.out`, l.id);
+}
+async function megaFinalGate(l, head, out = `${EVAL_DIR}/final/${l.id}_${head.slice(0, 7)}`) {
+  if (!megaScripted()) {
+    return megaGate(await megaVerify(l, head, out, 2 * MEGA_PAIRS, `mega:final ${l.id}`), 2 * MEGA_PAIRS);
+  }
+  const v = megaAb[head], j = await megaScript(l, head, out, (v ? 1 : 2) * MEGA_PAIRS, `mega:final ${l.id}`);
+  if (megaUnread(j)) return megaFinalGate(l, head, out);
+  const both = v && j && { ...v, ...j, pairs: [...v.pairs, ...j.pairs], null_pairs: [...v.null_pairs, ...j.null_pairs],
+    launches: v.launches, graph_replay: v.graph_replay };
+  return megaGate(v ? both : j && { ...j, constraints: 'pass' }, 2 * MEGA_PAIRS);
+}
+// The script's JSON line against its checksum; a failing relay is read again from the file (MoE 12-06 lost a 1.40x).
+async function megaChecked(o, file, id) {
+  const sum = (j) => [...j].reduce((a, c) => (a + c.charCodeAt(0)) % 1000000007, 0);
+  for (let i = 0; i < 3; i++, o = ((await megaRun(`tail -n 2 ${file}`, `mega:reread ${id}`)) || {}).out) {
+    const [j, s] = String(o || '').trim().split('\n').slice(-2);
+    if (j && Number(String(s).split(' ')[1]) === sum(j)) return JSON.parse(j);
+  }
+  return null;
+}
+// One small agent turn that does exactly one command (state file I/O, installing the winner).
+const megaRun = (cmd, label) => agentT(`Run EXACTLY this and nothing else:\n\`\`\`bash\n${cmd}\n\`\`\`\n` +
+  'Return {"ok": true, "out": "<stdout>"} if it exits 0, else {"ok": false, "out": "<output>"}.',
+{ phase: 'Optimize', label, effort: 'low', schema: obj({ ok: BOOL, out: STR }, ['ok']) });
+
+const MEGA_STRATEGY = {
+  beforeRound: async (round) => {
+    if (round === 1 && !megaDeadline) {   // no deadline from the caller: the default budget from now
+      const t = await megaEpoch('mega:clock');
+      if (t > 0) megaDeadline = t + MEGA_BUDGET_S;
+      log(`Mega WARNING: no deadline_epoch; ` +
+        (megaDeadline ? `using mega_time_budget_s=${MEGA_BUDGET_S} from now.` : 'clock unreadable, rounds only.'));
+    }
+    if (round === 1 && STATE_DIR && String(A.mega_resume_state) === 'true') {
+      const r = await megaRun(`cat ${STATE_DIR}/mega_state.json`, 'mega:resume');
+      try {
+        const s = JSON.parse(r.out);
+        megaLanes = s.lanes || []; megaBaseLaunches = s.base_launches || megaBaseLaunches; megaLadder = s.ladder || {};
+        megaFloor = s.floor || null;
+        megaBest = megaLanes.find((l) => l.id === s.best) || null;
+        log(`Mega: resumed ${megaLanes.length} lane(s).`);
+      } catch (e) { log('Mega: no state to resume.'); }
+    }
+    // Up to 3 calibration leases, pairs pooled: 4 null pairs on 8 ranks can set the noise alone (MoE v7, 12-05).
+    megaCal = megaCal || (async () => {
+      const pool = { control_pairs_pct: [], null_pairs_pct: [] };
+      for (let i = 1; i <= 3 && !(i > 1 && megaCalibrated(pool)); i++) {
+        const r = await agentT(roleAgent('benchmark_engineer', 'calibrate', 'Prove the measurement sees a change.', {
+          WORKSPACE: `${EVAL_DIR}/baseline`, EVAL_DIR, SKILL_DIR: WORKFLOW_DIR, GPU_ID: megaGpus(),
+          POSITIVE_CONTROL: MEGA_CONTROL, TARGET_GUARDS, COMMANDMENT, ...(i > 1 ? { POOLED_SO_FAR: pool } : {}),
+        }), { phase: 'Benchmark', label: i > 1 ? `mega:calibrate ${i}` : 'mega:calibrate',
+          schema: obj({ positive_control: { type: 'object' } }, ['positive_control']) });
+        for (const k of Object.keys(pool)) pool[k].push(...((r && r.positive_control && r.positive_control[k]) || []));
+        if (!megaCalibrated(pool)) {
+          log(`Mega: calibration ${i}: control median ${megaMedian(pool.control_pairs_pct.map(Number))}%, ` +
+            `noise ${megaNoise(pool.null_pairs_pct.map(Number))}%; pooling another lease.`);
+        }
+      }
+      return { positive_control: pool };
+    })();
+    if (round === 1 && megaKbSeeds.length && !megaLanes.some((l) => l.seed)) {   // stored versions, verified here
+      const ed = shq(megaEditable().join(','));
+      for (const k of megaKbSeeds) {
+        const tree = `${EVAL_DIR}/lanes/${k.id}`;
+        const r = await megaRun(`rm -rf ${tree} && git clone -q ${CANONICAL} ${tree} && ` +
+          `python3 ${EXPERIENCE_STORE} remap --patch ${shq(k.patch)} --out ${tree}.diff --editable ${ed} ` +
+          `--workspace ${tree} >/dev/null; cd ${tree} && ` +
+          `{ git apply ${tree}.diff 2>/dev/null || git apply ${shq(k.patch)}; } && git add -A && ` +
+          `git -c user.name=mega -c user.email=mega@local commit -qm 'kb seed ${k.direction || k.id}' && ` +
+          'git rev-parse HEAD', `mega:seed ${k.id}`);
+        const head = String((r && r.ok && r.out) || '').trim().split('\n').pop();
+        if (!/^[0-9a-f]{40}$/.test(head)) { log(`Mega: seed ${k.id} did not apply.`); continue; }
+        const l = { id: k.id, parent: 'experience store', parent_tree: CANONICAL, parent_head: '', tree, head,
+          seed: k.exp_dir, attempts: MEGA_MIN_ATTEMPTS, score: null,
+          note: `stored ${k.direction || 'version'}, ${k.speedup}x in an earlier run` };
+        megaLanes.push(l); l.sent_key = head; megaSeedChecks.push(megaCheck(l, head, 1));
+      }
+    }
+    if (round > 1 && !(await megaCalOk())) {
+      stopReason = 'the positive control did not separate from the null arm';
+      return { stop: true };
+    }
+    const left = await megaLeft(`mega-r${round}`);
+    if (left < MEGA_RESERVE_S + 600) {
+      stopReason = `${Math.round(left / 60)} min left, kept for the final verify`;
+      return { stop: true };
+    }
+    return { left };
+  },
+  plan: async (round, remaining, pre) => {
+    // The fusion target keeps two structures while their verified heads on the lowest rung are within 15% of each
+    // other: first drafts do not rank structures (attn TP4 12-10: 0.490x vs 0.498x, the dropped one was the
+    // structure a bare session took to 1.2x). One extra slot holds the second.
+    const fr = megaFrontier(), rivals = megaLanes.filter((l) => round > 1 && !l.closed && l.valid_n === fr)
+      .sort((a, b) => b.valid - a.valid);
+    // Correction: a leader still below the baseline that gained under 3% since the last plan has stalled; the
+    // best parked rival on that rung gets its slot back (TP4: flags 0.94x -> 0.947x while barrier waited 6 h).
+    const lead = rivals[0];
+    const stalled = lead && lead.valid < 1 && lead.valid_at_plan && lead.valid < lead.valid_at_plan * 1.03;
+    for (const l of megaLanes) l.valid_at_plan = l.valid;
+    const pair = rivals.length > 1 && (rivals[1].valid >= 0.85 * lead.valid || stalled) ? rivals.slice(0, 2) : [];
+    const slots = Math.min((round === 1 ? MEGA_K1 : MEGA_K) + (pair.length ? 1 : 0), remaining);
+    const reply = await agentT(roleAgent('tech_lead', 'plan_round', `Round ${round}: assign up to ${slots} lanes.`, {
+      EVAL_DIR, BOARD: megaBoard(), ROUND: round, SLOTS: slots, LANES: megaTable(), LADDER: megaLadder,
+      TURN_S: megaTurn(round),
+      BEST: megaBest && { lane_id: megaBest.id, score: megaBest.score, per_case: megaBest.per_case },
+      FLOOR: megaFloor && { ...megaFloor, best_pct: megaBest ? megaFloorPct(megaBest.score) : null },
+      BASELINE_PER_CASE, TARGET_GUARDS, REGRESSION_FLOORS: MEGA_FLOORS, LANE_MIN_ATTEMPTS: MEGA_MIN_ATTEMPTS,
+      MINUTES_LEFT: Number.isFinite(pre.left) ? Math.round(pre.left / 60) : null, COMMANDMENT,
+      SKILL_DIR: WORKFLOW_DIR,
+    }), { phase: 'Optimize', label: `mega:plan r${round}`, schema: MEGA_PLAN_SCHEMA });
+    // The floor is the largest of the lead's bounds (they overlap in one kernel, so never their sum).
+    const f = reply && reply.floor, fc = f && (BASELINE_PER_CASE || []).find((r) => r && r.name === f.case);
+    const terms = f ? ['memory_us', 'compute_us', 'comm_us'].map((k) => +f[k] || 0) : [];
+    f && (f.us = Math.max(0, ...terms));
+    if (fc && f.us > 0 && f.us < fc.latency_ms * 1000) {
+      megaFloor = { case: f.case, us: +f.us.toFixed(1), memory_us: terms[0], compute_us: terms[1], comm_us: terms[2],
+        basis: String(f.basis || '').slice(0, 300) };
+      log(`Mega r${round}: floor ${f.us} us on ${f.case} (${megaFloor.basis}).` +
+        (megaBest ? ` Best:${megaFloorNote(megaBest.score)}` : ''));
+    }
+    const live = (id) => megaLanes.find((l) => l.id === id && !l.closed);
+    for (const id of (reply && reply.close) || []) {
+      const l = live(id);
+      if (l && l.attempts >= MEGA_MIN_ATTEMPTS) { l.closed = true; log(`Mega r${round}: closed ${id}.`); }
+      else if (l) log(`Mega r${round}: close of ${id} refused (${l.attempts}/${MEGA_MIN_ATTEMPTS} attempts).`);
+    }
+    const picked = [], ids = new Set(((reply && reply.lanes) || []).map((a) => a.lane_id));
+    const held = pair.filter((l) => !ids.has(l.id)).length;   // slots kept for rivals the lead did not plan
+    const take = (l, goal, rewind, cap = slots) => {
+      if (picked.length >= cap || l.idle_until === round || picked.some((d) => d.lane === l)) return;
+      l.rewind_to = /^[0-9a-f]{7,40}$/.test(String(rewind || '')) ? rewind : '';
+      picked.push({ id: `r${round}_${l.id}`, lane: l, goal: String(goal || l.next || 'continue'), specialty: 'mega' });
+    };
+    for (const a of (reply && reply.lanes) || []) {
+      if (live(a.lane_id)) take(live(a.lane_id), a.goal, a.rewind_to, slots - held);
+      else if (/^[a-z0-9_]{1,40}$/.test(String(a.lane_id || '')) && !megaLanes.some((l) => l.id === a.lane_id)) {
+        // A new lane starts from the baseline, another lane's head, or a rung's stone.
+        const r = megaLadder[a.from_rung], p = megaLanes.find((l) => l.id === (r ? r.lane : a.parent) && l.head);
+        const lane = { id: a.lane_id, parent: p ? p.id : 'baseline', parent_tree: p ? p.tree : CANONICAL,
+          parent_head: p ? (r ? r.head : p.head) : '', tree: `${EVAL_DIR}/lanes/${a.lane_id}`, head: '',
+          attempts: 0, score: null, seed: p ? p.seed : '' };
+        if (picked.length < slots - held) { megaLanes.push(lane); take(lane, a.goal); }
+      }
+    }
+    for (const l of pair) take(l, l.next);
+    for (const l of megaLanes) if (!l.closed && l.attempts < MEGA_MIN_ATTEMPTS) take(l, l.next);   // investment floor
+    if (!picked.length && megaLanes.some((l) => !l.closed && l.idle_until === round)) return { skip: true };
+    if (!picked.length) { stopReason = (reply && reply.reasoning) || 'no lane planned'; return { stop: true }; }
+    return { directions: picked };
+  },
+  // Persistence: a lane owns the round window (MEGA_TURN_S); an author that stops early takes another turn from its
+  // own notes while 30 min remain, and a quick turn (<10 min) that commits nothing ends it. A head its author
+  // measured above the best is verified at once, beside the next turn; the window waits only for the last verify.
+  author: async (round, d) => {
+    const l = d.lane;
+    const now = () => megaLeft(`mega-a${round}-${l.id}`);
+    const left0 = await now();
+    let eng = null, turnLeft = left0, empty = false;
+    const checks = [];
+    for (let left = left0; ; left = await now()) {
+      const windowS = Math.min(megaTurn(round) - (left0 - left), left - MEGA_RESERVE_S);
+      if (eng && (!(Number.isFinite(left) && windowS > 1800) || (empty && turnLeft - left < 600))) break;
+      turnLeft = left; const head0 = l.head;
+      l.attempts += 1;
+      const turnS = Math.round(Math.max(600, Math.min(megaTurn(round), windowS)));
+      const peers = megaTable().filter((x) => x.lane_id !== l.id && !x.closed);
+      eng = await agentT(roleAgent('deep_engineer', 'optimize', `Advance lane ${l.id} only.`, {
+        LANE_ID: l.id, PEERS: peers, LANE_TREE: l.tree, LANE_HEAD: l.head, PARENT_TREE: l.parent_tree,
+        PARENT_HEAD: l.parent_head, REWIND_TO: l.rewind_to || '', GOAL: d.goal, LAST_NOTE: l.note || '',
+        BOARD: megaBoard(), TURN_S: turnS,
+        BEST: megaBest && { lane_id: megaBest.id, score: megaBest.score }, LADDER: megaLadder, TARGET_GUARDS,
+        REGRESSION_FLOORS: MEGA_FLOORS, GPU_ID: megaGpus(), GPUS_PER_JOB: String(GPU_RESOURCE.gpusPerJob),
+        SKILL_DIR: WORKFLOW_DIR, COMMANDMENT, BASELINE_PER_CASE, OUTPUT_DIR: `${EVAL_DIR}/round_${round}/${l.id}`,
+        codebase_context: `${EVAL_DIR}/codebase_context.md`,
+      }), { phase: 'Optimize', label: `mega:author r${round} ${l.id}`, schema: MEGA_AUTHOR_SCHEMA,
+        timeout_ms: (turnS + 900) * 1000, timeout_marker: true, max_retries: 1 });
+      if (!eng || eng.__agent_timed_out) {   // the agent may still be writing: the lane sits out next round
+        l.idle_until = round + 1;
+        log(`Mega r${round}: ${l.id} returned nothing; it sits out round ${round + 1}.`);
+        break;
+      }
+      l.rewind_to = '';
+      Object.assign(l, { tree: eng.tree || l.tree, head: eng.head || l.head, author_score: megaNum(eng.author_score),
+        launches: megaLaunch(eng.launches), note: String(eng.note || ''), next: String(eng.next || '') });
+      // Verify a new best, a new lowest rung at any speed, or a faster stone on the lowest rung.
+      const fr = megaFrontier(), key = `${l.head}`;
+      const best = Math.max(megaBest ? megaBest.score : 1, l.score || 0, l.sent || 0);
+      const rung = l.launches
+        && (l.launches < fr || (l.launches === fr && l.author_score > megaLadder[fr].score * 1.02));
+      if (says(eng.correctness, 'pass') && key !== l.sent_key && (l.author_score > best * 1.005 || rung)) {
+        l.sent_key = key;
+        l.sent = Math.max(l.sent || 0, l.author_score);
+        checks.push(megaCheck(l, l.head, round));
+      }
+      empty = (!!l.head && !!head0 && (l.head.startsWith(head0) || head0.startsWith(l.head))) || (!head0 && !l.head);
+      if (!megaDeadline) break;
+    }
+    await Promise.all(checks);
+    return { d, eng };
+  },
+  verify: async (round, prev) => prev,   // done inside the window (megaCheck)
+  closeRound: (results) => ({ done: results.filter(Boolean), stopped: null }),
+  select: () => megaLanes.filter((l) => l.score).sort((a, b) => b.score - a.score)[0] || null,
+  winnerOf: (l) => ({ id: l.id, source: `lane ${l.id}`, geomean: l.score, per_case: l.per_case || [] }),
+  recordWinner: (w, improved) => {
+    if (!w || !(improved || !finalWinner)) return;
+    megaBest = megaLanes.find((l) => l.id === w.id);
+    cumulative = Math.max(cumulative, w.geomean);
+    finalWinner = w;
+  },
+  roundCounters: (turns, improved) => { noImprove = improved ? 0 : noImprove + 1; },
+  memory: async (round) => {
+    history.rounds.push({ round, lanes: megaTable(), best: megaBest && megaBest.id });
+    if (STATE_DIR) await megaRun(`mkdir -p ${STATE_DIR} && cat > ${STATE_DIR}/mega_state.json <<'MEGA_EOF'\n` +
+      `${JSON.stringify(megaState())}\nMEGA_EOF`, `mega:state r${round}`);
+    return '';
+  },
+  stop: () => megaLanes.length > 0 && megaLanes.every((l) => l.closed),
+  // Finalist: the best verified heads are measured again with twice the pairs; the first that passes the
+  // same gate is fast-forwarded into CANONICAL, and the lane's own Report and Validate run on it.
+  afterLoop: async () => {
+    await Promise.all(megaSeedChecks);
+    const out = await MEGA_STRATEGY.deliver();
+    const w = megaDelivered.fast && megaDelivered.fast.l;   // write-back parent: the stored entry it grew from
+    if (w && w.seed) Object.assign(warm_start, { exp_dir: w.seed, direction: '' });
+    return out;
+  },
+  deliver: async () => {
+    if (!(await megaCalOk())) {
+      cumulative = 1.0; finalWinner = null;
+      log('Mega final: calibration failed; nothing installed.');
+      return null;
+    }
+    // Delivery: the fastest verified head is installed; the most fused rung that beats the baseline, if another
+    // head, ships beside it as final_fused_patch.diff (measured by the same fixed script first, same base). A fused
+    // rung within its noise of the fastest is the main deliverable itself (attn 12-10: 1 launch 1.420x vs 6, 1.418x).
+    const rungs = Object.entries(megaLadder)
+      .map(([n, r]) => ({ ...r, n: +n, l: megaLanes.find((x) => x.id === r.lane) }))
+      .filter((r) => r.beats && r.l).sort((a, b) => a.n - b.n || b.score - a.score);
+    const fast = megaLanes.filter((x) => x.score).sort((a, b) => b.score - a.score)
+      .map((x) => ({ l: x, head: x.verified_head, score: x.score }));
+    const fu = rungs[0], ed = megaEditable().map(shq).join(' ');
+    let pre = null;   // the fused rung's final measurement, when it is the main deliverable
+    if (fu && !(fast[0] && fast[0].head === fu.head)) {
+      const g = await megaFinalGate(fu.l, fu.head);
+      if (g.pass && fast[0] && g.score >= fast[0].score * (1 - (g.noise || 0))) pre = { head: fu.head, g };
+      const fp = `${EVAL_DIR}/final_fused_patch.diff`;
+      const w = g.pass && !pre && await megaRun(ed ? `${megaDelivDiff(`git -C ${fu.l.tree}`,
+        `$(git -C ${CANONICAL} rev-parse HEAD)`, fu.head)} > ${fp}` : `git -C ${fu.l.tree} diff --binary ` +
+        `$(git -C ${CANONICAL} rev-parse HEAD) ${fu.head} > ${fp}`, 'mega:fused');
+      if (w && w.ok) megaDelivered.fused = { n: fu.n, score: g.score, patch: fp };
+      log(`Mega final: most fused ${fu.l.id} ${fu.head.slice(0, 7)} (${fu.n} launches) ` +
+        (pre ? `holds at ${g.score.toFixed(4)}x, the fastest within noise: the main deliverable.`
+          : w && w.ok ? `holds at ${g.score.toFixed(4)}x; ${fp}.` : `not shipped (${g.why || 'patch'}).`));
+    }
+    const cands = [...(pre ? [fu] : []), ...fast, ...rungs]
+      .filter((c, i, a) => a.findIndex((d) => d.head === c.head) === i);
+    for (const { l, head } of cands.slice(0, 3)) {
+      if (megaDeadline && (await megaLeft('mega-final')) < 600) break;
+      const g = pre && head === pre.head ? pre.g : await megaFinalGate(l, head);
+      if (!g.pass) { log(`Mega final: ${l.id} ${head.slice(0, 7)} fails (${g.why}).`); continue; }
+      // Authors may return short shas; only the deliverable (the editable paths) is shipped.
+      // (no `git apply --allow-empty`: git < 2.35 rejects the flag, so an empty diff is skipped instead)
+      const ship = ed ? `D=$(mktemp) && ${megaDelivDiff(`git -C ${CANONICAL}`, 'HEAD', '"$H"')} > $D && ` +
+        `{ [ ! -s $D ] || git -C ${CANONICAL} apply --index $D; } && ` +
+        `git -C ${CANONICAL} commit -q --allow-empty -m "mega: ${l.id} $H (editable paths)"`
+        : `git -C ${CANONICAL} merge -q --ff-only "$H"`;
+      const r = await megaRun(`H=$(git -C ${l.tree} rev-parse --verify ${head}^{commit}) && ` +
+        `git -C ${CANONICAL} fetch -q ${l.tree} '+refs/heads/*:refs/mega/${l.id}/*' && ${ship} && ` +
+        `git -C ${CANONICAL} rev-parse HEAD`, `mega:install ${l.id}`);
+      if (!r || !r.ok) { log(`Mega final: installing ${l.id} failed: ${r && r.out}`); continue; }
+      cumulative = g.score; bestPerCase = g.per_case;
+      finalWinner = { id: l.id, source: `lane ${l.id}`, geomean: g.score, per_case: g.per_case };
+      const rung = Object.entries(megaLadder).find(([, x]) => x.head === head);
+      megaDelivered.fast = { l, n: +((rung || [])[0] || l.launches || 0) };
+      finalWinner.floor = megaFloor && { ...megaFloor, pct: megaFloorPct(g.score) };
+      log(`Mega final: ${l.id} ${head.slice(0, 7)} holds at ${g.score.toFixed(4)}x; installed.` +
+        `${megaFloorNote(g.score)} ` +
+        `Ladder: ${JSON.stringify(megaLadder)}. Fastest: ${fast[0] ? fast[0].score : '-'}x.`);
+      return null;
+    }
+    cumulative = 1.0; finalWinner = null;
+    log('Mega final: no lane holds against the frozen baseline.');
+    return null;
+  },
+};
+// region_ut: a caller (KernelFusion, the e2e kernel track) hands over its fixed UT task dir as it is. One agent reads
+// it once and returns what the caller did not pass: the task text (how to run it, editable files, cases,
+// tolerances) and the target and floor cases. The UT is never changed; Benchmark then proves it on the baseline.
+const REGION_UT = MEGA ? String(A.region_ut || '').trim() : '';
+if (REGION_UT) {
+  const ut = (await agentT(roleAgent('benchmark_engineer', 'region_ut',
+    `Read the region UT at ${REGION_UT} and describe the task it fixes, following GUIDE.`,
+    { REGION_UT, GUIDE: `${WORKFLOW_DIR}/knowledge/mega/mega_region_ut.md`, SKILL_DIR: WORKFLOW_DIR }),
+  { phase: 'Setup', label: 'mega:region_ut', schema: obj({ task: STR, target_guards: STRS,
+    regression_floor_by_guard: { type: 'object', additionalProperties: { type: 'number' } } }, ['task', 'target_guards']) })) || {};
+  if (ut.task) TASK = `${ut.task}${TASK ? `\n${TASK}` : ''}`;
+  if (!TARGET_GUARDS.length) TARGET_GUARDS.push(...argList(ut.target_guards));
+  if (!Object.keys(MEGA_FLOORS).length) Object.assign(MEGA_FLOORS, ut.regression_floor_by_guard || {});
+  log(`Mega: region UT ${REGION_UT}: target ${TARGET_GUARDS.join(',') || '-'}, floors ${JSON.stringify(MEGA_FLOORS)}.`);
 }
 
 // ===========================================================================
@@ -2306,7 +3123,7 @@ const setup = await agentT(
     EXPECTED_DEVICE_NAME, EXPECTED_PHYSICAL_CU_COUNT,
     ...(STATE_DIR ? { STATE_DIR } : {}),
   }),
-  { phase: 'Setup', label: 'director:setup', schema: SETUP_SCHEMA, timeout_ms: SETUP_AGENT_TIMEOUT_MS });
+  { phase: 'Setup', label: 'director:setup', schema: SETUP_SCHEMA });
 if (!setup || !setup.eval_dir) throw new Error('Setup failed: director did not return an eval_dir');
 const EVAL_DIR = setup.eval_dir;
 const CANONICAL = setup.workspace;       // canonical current-best workspace (advances each round)
@@ -2318,13 +3135,21 @@ if (!GFX) {
   throw new Error('Setup failed: director did not return device_gfx (required; refuse CDNA knowledge without an ISA)');
 }
 if (!DEVICE_TARGET) {
-  throw new Error('Setup failed: director did not return device_target (r9700 | r9600d | unknown)');
+  throw new Error('Setup failed: director did not return device_target (r9700 | r9600d | w7900 | unknown)');
 }
-if (!Number.isFinite(SETUP_PHYSICAL_CU_COUNT) || SETUP_PHYSICAL_CU_COUNT <= 0) {
+if ((!Number.isFinite(SETUP_PHYSICAL_CU_COUNT) || SETUP_PHYSICAL_CU_COUNT <= 0)) {
   throw new Error('Setup failed: director did not return a positive physical_cu_count');
 }
 if (GFX === 'gfx1200') {
   throw new Error('Detected gfx1200, which is not validated by this workflow; refusing R9700 guidance');
+}
+if (GFX === 'gfx1100' && DEVICE_TARGET !== 'w7900') {
+  throw new Error(
+    `Detected gfx1100 with device_target=${DEVICE_TARGET}: only the exact Radeon Pro W7900 is ` +
+    'validated on gfx1100; refusing RDNA3 guidance');
+}
+if (DEVICE_TARGET === 'w7900' && GFX !== 'gfx1100') {
+  throw new Error(`Setup returned device_target=w7900 on ${GFX}: w7900 requires gfx1100`);
 }
 if (EXPECTED_GFX && GFX !== EXPECTED_GFX) {
   throw new Error(`GPU architecture mismatch: expected ${EXPECTED_GFX}, detected ${GFX || 'unknown'}`);
@@ -2347,6 +3172,8 @@ const DEVICE_NAME = EXPECTED_DEVICE_NAME || SETUP_DEVICE_NAME;
 const PHYSICAL_CU_COUNT = EXPECTED_PHYSICAL_CU_COUNT > 0
   ? EXPECTED_PHYSICAL_CU_COUNT : SETUP_PHYSICAL_CU_COUNT;
 // Products with a `product:` section in e2e_workflow/knowledge/analysis_skills/roofline/peaks.md.
+// The W7900's section holds AMD's published peaks, with no BF16, FP8 or INT4 entry; the roles say
+// which axes that leaves.
 const CALIBRATED_PRODUCTS = ['r9700', 'r9600d'];
 // ISA rows of peaks.md that hold only at the CU count they were measured on: the 8050S / 8040S share
 // gfx1151 with the 40-CU 8060S. Any other part of an isolated family is a hard unknown, as
@@ -2355,10 +3182,25 @@ const TABULATED_CU = { gfx1151: 40 };
 const GPU_FAMILY = gpuFamily(GFX);
 const ROOFLINE_STATUS = (CALIBRATED_PRODUCTS.includes(DEVICE_TARGET) && GFX === 'gfx1201')
   ? `calibrated-${DEVICE_TARGET}`
+  : (DEVICE_TARGET === 'w7900' && GFX === 'gfx1100') ? 'calibrated-w7900'
   : /^gfx120/.test(GFX) ? 'unknown-device-not-r9700'
   : TABULATED_CU[GFX] === Number(PHYSICAL_CU_COUNT) ? `tabulated-${GFX}`
   : GPU_FAMILY.isolate ? `unknown-${GFX}-not-tabulated`
   : 'non-rdna';
+// PROFILING is OFF by default; args.profile='on' restores it. Off: no baseline profile, no reprofile
+// after a commit or a warm-start adopt, and neither the benchmark engineer nor the engineers run the
+// profiler. On a prepared extract UT one profiled run costs 20-40 min, and on the AgentX stacks
+// rocprofv3 aborts outright (LLVM option clash with FlyDSL), so every profile agent spent 10-30 min
+// on the fault ladder before falling back (GEAK #606). Every consumer already tolerates a null summary.
+const PROFILE_ON = String(A.profile != null ? A.profile : 'off').trim().toLowerCase() === 'on';
+// gfx1100 counters are valid only at the profile_standard level, which the operator sets and declares
+// in gpu_perf_level (Hyperloom records it as stable_std; amd-smi prints AMDSMI_DEV_PERF_LEVEL_STABLE_STD).
+// With profiling off no agent collects counters, so the safe set also needs PROFILE_ON.
+// The key is sent only on the W7900, so every other prompt stays byte-identical.
+const GPU_PERF_LEVEL = String(A.gpu_perf_level || '').trim().toLowerCase().replace(/^amdsmi_dev_perf_level_/, '');
+const AT_PROFILE_STANDARD = GPU_PERF_LEVEL === 'profile_standard' || GPU_PERF_LEVEL === 'stable_std';
+const COUNTER_INPUTS = DEVICE_TARGET === 'w7900'
+  ? { COUNTER_GUIDANCE: PROFILE_ON && AT_PROFILE_STANDARD ? 'gfx1100-safe-set' : 'unavailable' } : {};
 if (GPU_FAMILY.isolate) {
   // Until the perf/learned stores implement metadata-enforced gens filtering, fail closed:
   // an isolating family (GPU_FAMILIES) gets the dedicated in-tree hardware guide but no CDNA-biased cards.
@@ -2375,10 +3217,38 @@ if (!GPU_RESOURCE.explicit && setup.gpu_requirement) {
       `${setup.gpu_requirement.evidence || 'no evidence'}) -> ${GPU_JOB}`);
   }
 }
+// The GPU count is final from here. A UT-module multi-GPU task (UT_MR: more than one GPU, and the task
+// itself declares more than one) owes each rank's time and the alignment method for every timed case
+// (A01): Benchmark, Report and Validate switch to the *_MR schemas and get GPUS_PER_JOB. After Setup
+// every GPU command carries the UT's whole-run limit as GEAK_GPU_RUN_TIMEOUT, and the agent wait limit
+// covers up to 3 full UT runs + 2 (A22; see AGENT_WAIT_MS). Any other job adds nothing: prompts, schemas, limits
+// and the return are unchanged.
+const RANKS = GPU_RESOURCE.gpusPerJob;
+const DECLARATION = setup.task_declaration && typeof setup.task_declaration === 'object' ? setup.task_declaration : {};
+const DECLARED_GPUS = Number.isInteger(DECLARATION.required_gpu_count) ? DECLARATION.required_gpu_count : 0;
+UT_MR = RANKS > 1 && DECLARED_GPUS > 1;
+if (UT_MR) {
+  const total = DECLARATION.ut_total_s;
+  const usable = typeof total === 'number' && Number.isFinite(total) && total > 0;
+  UT_TOTAL_S = usable ? total : 3600;
+  if (AGENT_TIMEOUT_MS > 0) AGENT_WAIT_MS = Math.max(AGENT_TIMEOUT_MS, (3 + 2) * UT_TOTAL_S * 1000);
+  const evidence = Array.isArray(DECLARATION.evidence) ? DECLARATION.evidence.join('; ') : '';
+  const limitNote = usable ? ''
+    : ` (task_declaration.ut_total_s ${JSON.stringify(total)} is not a positive number: multi-rank default)`;
+  const waitNote = AGENT_WAIT_MS > 0
+    ? `${AGENT_WAIT_MS} ms = max(agent_timeout_ms ${AGENT_TIMEOUT_MS}, (3 + 2) x ${UT_TOTAL_S} s)`
+    : `off (agent_timeout_ms ${AGENT_TIMEOUT_MS})`;
+  log(`UT-module multi-GPU task: ${RANKS} GPUs per job; the task declares ${DECLARED_GPUS} ` +
+    `(${evidence || 'no evidence'}). Whole-UT limit ${UT_TOTAL_S} s${limitNote} -> ` +
+    `GEAK_GPU_RUN_TIMEOUT=${UT_TOTAL_S} on every GPU command; agent wait limit ${waitNote}.`);
+}
+const MR_INPUTS = UT_MR ? { GPUS_PER_JOB: RANKS } : {};
 // `_task` is the e2e head's DIRECTORY suffix, and the director returns the basename verbatim, so it
 // would otherwise ride into the session id and the stored record. The canonical id is folded store-
 // side (experience_store.remote_identity); this keeps the rest of the run calling it one name.
-const KERNEL_NAME = String(setup.kernel_name || '').replace(/_task$/, '') || setup.kernel_name;
+// A note the Director appends ("<name> (triton, author mode; ...)") is dropped the same way.
+const KERNEL_NAME = String(setup.kernel_name || '').trim().split(/[\s(;]/)[0]
+  .replace(/_task$/, '') || setup.kernel_name;
 const COMMANDMENT = `${EVAL_DIR}/COMMANDMENT.md`;
 log(`Setup done. EVAL_DIR=${EVAL_DIR}`);
 
@@ -2427,6 +3297,7 @@ if (MODE === 'author') {
     { phase: 'Author', label: `author:${TARGET_LANGUAGE}`, schema: AUTHOR_SCHEMA });
   if (!authored || !authored.authored || !says(authored.correctness, 'pass')) {
     log(`Author mode FAILED for ${TARGET_LANGUAGE}: ${authored ? authored.notes || authored.correctness : 'no result'}. Aborting (no seed to optimize).`);
+    if (!authored) await stopLaneWork(EVAL_DIR, `author:${TARGET_LANGUAGE} returned nothing`, 'Author');
     return {
       mode: 'author', authored: false, target_language: TARGET_LANGUAGE,
       eval_dir: EVAL_DIR, kernel_name: KERNEL_NAME,
@@ -2441,10 +3312,11 @@ if (MODE === 'author') {
 // PHASE: Analyze + Roadmap (TechLead)
 // ===========================================================================
 phase('Analyze');
-const analysis = await agentT(
+let analysis = await agentT(
   roleAgent('tech_lead', 'analyze', 'Analyze the kernel and write the roadmap.', {
     WORKSPACE: CANONICAL, EVAL_DIR, TASK, SKILL_DIR: WORKFLOW_DIR,
     KERNEL_KNOWLEDGE_DIR, GFX, DEVICE_TARGET, PHYSICAL_CU_COUNT, ROOFLINE_STATUS,
+    ...COUNTER_INPUTS,
     ...RESUME_INPUT,
   }),
   { phase: 'Analyze', label: 'tech_lead:analyze', schema: ANALYZE_SCHEMA });
@@ -2464,40 +3336,59 @@ phase('Benchmark');
 let bench = await agentT(
   roleAgent('benchmark_engineer', 'setup', 'Build the COMMANDMENT and record a reliable baseline.', {
     WORKSPACE: CANONICAL, EVAL_DIR, SKILL_DIR: WORKFLOW_DIR, GPU_ID: GPU_POOL,
-    ANALYSIS: analysis,
+    ANALYSIS: analysis, PROFILING: PROFILE_ON ? 'on' : 'off',
     ...(HARNESS_ADDENDUM ? { HARNESS_ADDENDUM } : {}),
     ...(WORKLOAD_SPEC_PATH ? { WORKLOAD_SPEC_PATH } : {}),
     ...(WORKLOAD_SPEC ? { WORKLOAD_SPEC } : {}),
+    ...MR_INPUTS,
+    ...(MEGA ? { TARGET_GUARDS } : {}),
   }),
-  { phase: 'Benchmark', label: 'benchmark_engineer', schema: BENCH_SCHEMA, timeout_ms: SETUP_AGENT_TIMEOUT_MS });
-// A guard that fired (or a reply without the baseline) does not mean no baseline was recorded: the engineer
-// saves COMMANDMENT.md and baseline_timing.json before it returns. Read them back before failing the lane.
+  { phase: 'Benchmark', label: 'benchmark_engineer', schema: UT_MR ? BENCH_SCHEMA_MR : BENCH_SCHEMA });
+if (MEGA && bench) for (const r of bench.baseline_launches || []) megaBaseLaunches[r.case] = r.launches;
+// A cut-off engineer may have saved COMMANDMENT.md and baseline_timing.json: read them back before failing.
+if (!MEGA && (!bench || !bench.baseline_per_case)) bench = await agentT(roleAgent('benchmark_engineer', 'recover',
+  'Return the baseline a previous benchmark engineer of this lane saved.', { WORKSPACE: CANONICAL, EVAL_DIR,
+    SKILL_DIR: WORKFLOW_DIR, GPU_ID: GPU_POOL, ANALYSIS: analysis, ...(WORKLOAD_SPEC_PATH ? { WORKLOAD_SPEC_PATH } : {}) }),
+  { phase: 'Benchmark', label: 'benchmark_engineer:recover', schema: UT_MR ? BENCH_SCHEMA_MR : BENCH_SCHEMA });
 if (!bench || !bench.baseline_per_case) {
-  log('  benchmark_engineer returned no baseline; recovering it from EVAL_DIR (COMMANDMENT.md, baseline_timing.json).');
-  bench = await agentT(
-    roleAgent('benchmark_engineer', 'recover', 'Return the baseline a previous benchmark engineer of this lane saved.', {
-      WORKSPACE: CANONICAL, EVAL_DIR, SKILL_DIR: WORKFLOW_DIR, GPU_ID: GPU_POOL, ANALYSIS: analysis,
-      ...(WORKLOAD_SPEC_PATH ? { WORKLOAD_SPEC_PATH } : {}),
-    }),
-    { phase: 'Benchmark', label: 'benchmark_engineer:recover', schema: BENCH_SCHEMA, timeout_ms: SETUP_AGENT_TIMEOUT_MS });
+  await stopLaneWork(EVAL_DIR, 'benchmark_engineer returned no baseline', 'Benchmark');
+  throw new Error('Benchmark setup failed: no baseline recorded');
 }
-if (!bench || !bench.baseline_per_case) throw new Error('Benchmark setup failed: no baseline recorded');
 const BASELINE_PER_CASE = bench.baseline_per_case;
 const BASELINE_GEOMEAN_MS = bench.baseline_geomean_ms;
+// A multi-rank baseline needs a merged time per case; each rank's time and the alignment method are
+// kept when the UT reports them, and their absence is only noted (the merged time is the baseline).
+const BENCH_RANK_GAP = UT_MR ? benchRankGap(BASELINE_PER_CASE) : '';
+const BENCH_RANK_NOTE = UT_MR && !BENCH_RANK_GAP ? benchRankNote(BASELINE_PER_CASE, RANKS) : '';
+if (BENCH_RANK_GAP) {
+  bench.reliable = false;
+  bench.notes = `${bench.notes ? `${bench.notes} ` : ''}[lane] multi-GPU baseline without a merged time: ` +
+    `${BENCH_RANK_GAP}.`;
+  log(`Benchmark WARNING: ${RANKS}-GPU job but ${BENCH_RANK_GAP}; baseline marked unreliable.`);
+} else if (BENCH_RANK_NOTE) {
+  bench.notes = `${bench.notes ? `${bench.notes} ` : ''}[lane] multi-GPU baseline uses the merged time; ` +
+    `${BENCH_RANK_NOTE}.`;
+  log(`Benchmark note: ${RANKS}-GPU job, ${BENCH_RANK_NOTE}; merged times used.`);
+}
 log(`Benchmark done. ${bench.num_test_cases || BASELINE_PER_CASE.length} cases, baseline geomean ${BASELINE_GEOMEAN_MS} ms, reliable=${bench.reliable}`);
 
 // ===========================================================================
-// PHASE: Baseline profile (Profile Engineer)
+// PHASE: Baseline profile (Profile Engineer) — only with args.profile='on' (see PROFILE_ON).
 // ===========================================================================
 phase('Profile');
-let profileSummary = await agentT(
+let profileSummary = null;
+const baselineProfile = !PROFILE_ON ? null : await agentT(
   roleAgent('profile_engineer', 'baseline', 'Profile the baseline and classify the bottleneck.', {
     WORKSPACE: CANONICAL, EVAL_DIR, SKILL_DIR: WORKFLOW_DIR, GPU_ID: GPU_POOL, ROUND: 0,
     COMMANDMENT, GFX, DEVICE_TARGET, PHYSICAL_CU_COUNT, ROOFLINE_STATUS,
+    ...COUNTER_INPUTS,
     ...RESUME_INPUT,
   }),
-  { phase: 'Profile', label: 'profile_engineer:baseline', schema: PROFILE_SCHEMA, timeout_ms: SETUP_AGENT_TIMEOUT_MS });
-log(`Baseline bottleneck: ${profileSummary ? profileSummary.bottleneck : '?'} (dispatch_count=${profileSummary ? profileSummary.dispatch_count : '?'})`);
+  { phase: 'Profile', label: 'profile_engineer:baseline', schema: PROFILE_SCHEMA });
+profileSummary = baselineProfile;
+log(PROFILE_ON
+  ? `Baseline bottleneck: ${profileSummary ? profileSummary.bottleneck : '?'} (dispatch_count=${profileSummary ? profileSummary.dispatch_count : '?'})`
+  : 'Profile: skipped (args.profile is off).');
 
 // ===========================================================================
 // PHASE: Research (Deep Research Agent — OPT-IN via args.dra_enabled)
@@ -2509,7 +3400,7 @@ log(`Baseline bottleneck: ${profileSummary ? profileSummary.bottleneck : '?'} (d
 // the run — the known v4 failure mode the hang-guard was built for). DEFAULT OFF → no behavior change.
 // ===========================================================================
 let researchBriefPath = '';   // EVAL_DIR/deep_search_brief.md when the DRA produced one; '' otherwise
-if (DRA_ENABLED) {
+if (DRA_ENABLED && !MEGA) {
   phase('Research');
   const RESEARCH_DIR = `${EVAL_DIR}/research`;
 
@@ -2752,8 +3643,12 @@ ${resolveScript}
       log(`[kb] NOTE: no ${TARGET_LANGUAGE} page, but the store holds ${otherLangs.join(', ')} — ` +
         `check the target_language this lane was invoked with.`);
     }
+    // mode=mega: stored versions become seed lanes (verified in the run like any head), never adopted here.
+    if (MEGA) {
+      megaKbSeeds = cands.filter((c) => c.patch_path).map((c) => ({ id: `kb_${c.rank}`, patch: c.patch_path,
+        speedup: c.speedup, direction: c.direction || '', exp_dir: c.exp_dir || '' }));
     // reference-only: prose is already mirrored to EVAL_DIR/kb_references by the resolver; do not apply.
-    if (!WARM_START_REF_ONLY) {
+    } else if (!WARM_START_REF_ONLY) {
       const editableCsv = ((analysis && analysis.modifiable_files) || []).join(',');
       for (const c of cands) {                              // already rank-ordered (fastest first)
         const rec = warm_start.candidates.find(x => x.rank === c.rank);
@@ -2818,14 +3713,16 @@ correctness check; only report committed=true if it still passes. Return JSON {c
             warm_start.exp_dir = c.exp_dir || '';
             if (rec) { rec.status = 'adopted'; rec.outcome = 'validated'; rec.verified_speedup = sp; }
             log(`[kb] warm-start ADOPTED ${c.slug} @ ${sp.toFixed(2)}x — optimizing from the patched state.`);
-            profileSummary = await agentT(
-              roleAgent('profile_engineer', 'reprofile',
-                'Re-profile the adopted warm-start state and classify the new bottleneck.', {
-                WORKSPACE: CANONICAL, EVAL_DIR, SKILL_DIR: WORKFLOW_DIR, GPU_ID: GPU_SINGLE, ROUND: 0,
-                COMMANDMENT, PREVIOUS_METRICS: profileSummary,
-              }),
-              { phase: 'WarmStart', label: 'warm_start:reprofile', schema: PROFILE_SCHEMA }) || profileSummary;
-            if (history) history.bottleneck_now = profileSummary ? profileSummary.bottleneck : history.bottleneck_now;
+            if (PROFILE_ON) {
+              profileSummary = await agentT(
+                roleAgent('profile_engineer', 'reprofile',
+                  'Re-profile the adopted warm-start state and classify the new bottleneck.', {
+                  WORKSPACE: CANONICAL, EVAL_DIR, SKILL_DIR: WORKFLOW_DIR, GPU_ID: GPU_SINGLE, ROUND: 0,
+                  COMMANDMENT, PREVIOUS_METRICS: profileSummary, ...COUNTER_INPUTS,
+                }),
+                { phase: 'WarmStart', label: 'warm_start:reprofile', schema: PROFILE_SCHEMA }) || profileSummary;
+              if (history) history.bottleneck_now = profileSummary ? profileSummary.bottleneck : history.bottleneck_now;
+            }
             if (WARM_START_RETURN_AFTER) { skipLoop = true; warm_start.returned_after_read_kb = true; }
             break;
           }
@@ -2877,7 +3774,12 @@ if (EVO && !(await EVO.initialize())) {
 }
 
 let plannerStopReason = '';
-while (!skipLoop && dispatched < BUDGET && noImprove < MAX_NO_IMPROVE) {
+// The round loop is shared by every mode. STRATEGY is the mode's search strategy: null runs the greedy
+// patch search below (plan -> engineers -> verify -> integrate -> commit the round winner into CANONICAL);
+// mode=mega supplies MEGA_STRATEGY, whose hooks replace the steps it owns. A strategy ends on the budget or
+// its own stop rule, not on no-improve rounds.
+const STRATEGY = MEGA ? MEGA_STRATEGY : null;
+while (!skipLoop && dispatched < BUDGET && (STRATEGY || noImprove < MAX_NO_IMPROVE) && round < MAX_ROUNDS) {
   // --- (0) HARD STOP: no new round may START past the deadline ----------
   // Checked BEFORE round++ so an expired check does not inflate the round count. The in-flight round
   // is never interrupted — a killed round leaves a half-verified patch and no report.
@@ -2886,6 +3788,13 @@ while (!skipLoop && dispatched < BUDGET && noImprove < MAX_NO_IMPROVE) {
   if (left <= 0) {
     deadlineHit = true;
     log(`WALL-CLOCK DEADLINE reached after ${round} round(s) (budget used ${dispatched}/${BUDGET}) — ` +
+        `starting no further rounds; going straight to report + validation.`);
+    break;
+  }
+  if (roundWouldOutlastTail(left)) {
+    deadlineHit = true;
+    log(`WALL-CLOCK DEADLINE: ${(left / 60).toFixed(0)} min left plus the ${(ROUND_TAIL_S / 60).toFixed(0)} min tail ` +
+        `is under the longest round (${(longestRoundS / 60).toFixed(0)} min) after ${round} round(s) — ` +
         `starting no further rounds; going straight to report + validation.`);
     break;
   }
@@ -2898,6 +3807,8 @@ while (!skipLoop && dispatched < BUDGET && noImprove < MAX_NO_IMPROVE) {
   round++;
   const remaining = BUDGET - dispatched;
   phase('Optimize');
+  const pre = STRATEGY ? await STRATEGY.beforeRound(round) : null;
+  if (pre && pre.stop) break;
 
   // --- (a) Plan the round (TechLead) ------------------------------------
   const planInputs = (forbidStop) => ({
@@ -2907,6 +3818,7 @@ while (!skipLoop && dispatched < BUDGET && noImprove < MAX_NO_IMPROVE) {
     CURRENT_BEST_PER_CASE: bestPerCase, HISTORY: history,
     KERNEL_KNOWLEDGE_DIR, KK_OPERATOR, KK_LANGUAGE, KK_REFS,
     GFX, DEVICE_TARGET, PHYSICAL_CU_COUNT, ROOFLINE_STATUS,
+    ...COUNTER_INPUTS,
     ...KB_INPUTS,
     // DRA brief (REFERENCE), from main. plan_round reads it and seeds directions[] from the ranked
     // DRA directions — see tech_lead.md plan_round. Spread conditionally, so when dra_enabled was off
@@ -2948,10 +3860,13 @@ while (!skipLoop && dispatched < BUDGET && noImprove < MAX_NO_IMPROVE) {
   // Eikos shadow: freeze the state the planning attempt sees, before that attempt.
   let eikosSnap = EIKOS_SHADOW_ON ? eikosSnapshot(round, left, 'pre_plan_clock') : null;
   const forcedBeforeRound = forcedReplans;
-  let plan = await agentT(
+  // A strategy's plan returns {directions}, {skip} (re-plan next round) or {stop}.
+  let plan = STRATEGY ? await STRATEGY.plan(round, remaining, pre) : await agentT(
     roleAgent('tech_lead', 'plan_round', 'Decide this round\'s orthogonal directions (or stop).',
       planInputs(false)) + evoPlannerRole,
     { phase: 'Optimize', label: `tech_lead:plan r${round}`, schema: PLAN_SCHEMA });
+  if (STRATEGY && plan.stop) break;
+  if (STRATEGY && plan.skip) continue;
   const eikosFirstChoice = EIKOS_SHADOW_ON ? eikosRawChoice(plan) : null;
 
   // NO EARLY STOP: keep refusing while the window is materially unspent. This used to refuse ONCE,
@@ -2976,7 +3891,7 @@ while (!skipLoop && dispatched < BUDGET && noImprove < MAX_NO_IMPROVE) {
 
   // Eikos shadow: the model's own final choice, read before the harness filter below can change it.
   const eikosFinalRaw = EIKOS_SHADOW_ON ? eikosRawChoice(plan) : null;
-  if (plan && Array.isArray(plan.directions) && ROOFLINE_STATUS.startsWith('unknown')) {
+  if (!STRATEGY && plan && Array.isArray(plan.directions) && ROOFLINE_STATUS.startsWith('unknown')) {
     const before = plan.directions.length;
     plan.directions = plan.directions.filter((d) =>
       !/roofline|peak\s*(?:flops|bandwidth)|%\s*of\s*peak/i.test(
@@ -3002,17 +3917,18 @@ while (!skipLoop && dispatched < BUDGET && noImprove < MAX_NO_IMPROVE) {
     break;
   }
 
-  let directions = plan.directions.slice(0, remaining).map((d, i) => ({
+  // A strategy's directions are already bound to their lanes.
+  let directions = STRATEGY ? plan.directions : plan.directions.slice(0, remaining).map((d, i) => ({
     ...d,
     idx: i,
     id: d.id || `r${round}_d${i}`,
-    gpu_id: GPU_MODE === 'pin' && !GPU_JOB ? GPU_LIST[i % GPU_LIST.length] : GPU_POOL,
+    gpu_id: GPU_MODE === 'pin' && !GPU_JOB ? onEngine(GPU_LIST[i % GPU_LIST.length]) : GPU_POOL,
     out_dir: `${EVAL_DIR}/round_${round}/engineer_${i}`,
   }));
   // deep_explore is a DEDICATED-ROUND, heavyweight mandate: if the plan includes one, run ONLY it this
   // round (its broad ground-up rewrite touches many files and can't be merged with specialist patches),
   // and charge DEEP_COST against the budget. Otherwise each specialist direction costs 1.
-  const deepDir = directions.find(d => d.specialty === 'deep_explore');
+  const deepDir = !STRATEGY && directions.find(d => d.specialty === 'deep_explore');
   if (deepDir) directions = [deepDir];
   const roundCost = directions.reduce((s, d) => s + (d.specialty === 'deep_explore' ? DEEP_COST : 1), 0);
   dispatched += roundCost;
@@ -3023,6 +3939,7 @@ while (!skipLoop && dispatched < BUDGET && noImprove < MAX_NO_IMPROVE) {
   const results = await pipeline(
     directions,
     async (d) => {
+      if (STRATEGY) return STRATEGY.author(round, d);
       if (EVO) {
         try {
           d.evo_prepared = await EVO.prepare(d);
@@ -3082,6 +3999,7 @@ ${cfg({
         CANONICAL, GPU_ID: d.gpu_id, SKILL_DIR: WORKFLOW_DIR, COMMANDMENT,
         codebase_context: `${EVAL_DIR}/codebase_context.md`,
         profiling_summary: profileSummary ? profileSummary.summary_path : '',
+        PROFILING: PROFILE_ON ? 'on' : 'off',
         baseline_per_case: BASELINE_PER_CASE,
         INSIGHTS: history.insights,
         KERNEL_KNOWLEDGE_DIR, KK_OPERATOR, KK_LANGUAGE,
@@ -3091,15 +4009,22 @@ ${cfg({
       })}
 
 Return ONLY the worker_result.json structure as StructuredOutput.` +
-      // Built inline, not via roleAgent(), so the injection has to be appended here too.
+      // Built inline, not via roleAgent(), so the injection has to be appended here too (and, for a
+      // UT-module multi-GPU task only, the multi-GPU block).
       expertSkillsBlock(isDeep ? 'deep_engineer' : 'engineer') +
-      (EVO ? `\n\nAlso Read ${WORKFLOW_DIR}/../evo/roles/engineer.md for the selected-parent and donor contract.` : ''),
+      (UT_MR ? multiGpuBlock(isDeep ? 'deep_engineer' : 'engineer') : '') +
+      (EVO ? `\n\nAlso Read ${WORKFLOW_DIR}/../evo/roles/engineer.md for the selected-parent and donor contract.` : '') +
+      fastModeEngineerBlock(d.out_dir),
       { phase: 'Optimize', label: `${isDeep ? 'deep' : 'eng'} ${d.id}:${d.specialty}`, schema: ENG_SCHEMA }, route
     ).then((eng) => ({ d, eng, route }));
     },
 
     async (prev) => {
+      if (STRATEGY) return STRATEGY.verify(round, prev);
       const { d, eng, route } = prev;
+      // Engineers run gpu_lock.sh from KERNEL_PATH; verify works in out_dir/verify, so it is not blocked.
+      await stopAfterTimeout(eng, `${d.specialty === 'deep_explore' ? 'deep' : 'eng'} ${d.id}:${d.specialty}`,
+        `${d.out_dir}/workspace`, 'Optimize');
       if (EVO && prev.evo_prepare_failed) return { d, eng, ver: null };
       let patch = `${d.out_dir}/best_patch.diff`;
       // Harvest is MEASUREMENT-anchored, not return-value-anchored. An engineer only writes
@@ -3141,7 +4066,7 @@ Return ONLY the worker_result.json structure as StructuredOutput.` +
           ...(REQUIRE_GRAPH_CAPTURE ? { REQUIRE_GRAPH_CAPTURE: '1' } : {}),
         }),
         { phase: 'Verify', label: vlabel, schema: VERIFY_SCHEMA }, vroute
-      ).then((ver) => {
+      ).then((ver) => stopAfterTimeout(ver, vlabel, `${d.out_dir}/verify`, 'Verify')).then((ver) => {
         // eikos v2 E1 (R2): feed the verifier's own terminal outcome to P1 (shadow by default). A verifier
         // that produced a USABLE measurement did its job — SUCCESS — even if it found a bad kernel; an
         // `invalid_measurement` is INFRA (not the verifier's fault) and moves nothing; a null return is
@@ -3171,8 +4096,15 @@ Return ONLY the worker_result.json structure as StructuredOutput.` +
   );
 
   const clean = results.filter(Boolean);
+  // A strategy closes its own turns; one that stopped with nothing done ends the run here.
+  const turns = STRATEGY ? STRATEGY.closeRound(results) : null;
+  if (turns && turns.stopped && !turns.done.length) {
+    stopReason = turns.stopped.reason;
+    break;
+  }
   if (EVO) await EVO.recordBatch(clean);
-  const verified = clean.filter(r => r.ver && says(r.ver.status, 'verified') &&
+  // A strategy selects from its own candidates below; nothing is merged.
+  const verified = STRATEGY ? [] : clean.filter(r => r.ver && says(r.ver.status, 'verified') &&
     says(r.ver.correctness, 'pass') && primSpeedup(r.ver) > CANDIDATE_FLOOR);
   // Routing: a direction that did not produce a verified, correct, above-floor patch is a failed cycle
   // for its lane. Honest below-floor counts too — the task was the speedup, not a clean return.
@@ -3230,6 +4162,7 @@ Return ONLY the worker_result.json structure as StructuredOutput.` +
         INSIGHTS: history.insights,
       }),
       { phase: 'Merge', label: `integrate r${round}`, schema: INTEGRATE_SCHEMA });
+    await stopAfterTimeout(integrate, `integrate r${round}`, `${EVAL_DIR}/round_${round}/integrate`, 'Merge');
     const integrateCustody = EVO && integrate && integrate.best && integrate.best.patch_file
       ? await EVO.checkPatch({ id: `r${round}_integrated` }, integrate.best.patch_file) : null;
     const integPrim = integrate && integrate.best ? primSpeedup({
@@ -3248,7 +4181,8 @@ Return ONLY the worker_result.json structure as StructuredOutput.` +
   }
 
   candidates.sort((a, b) => b.geomean - a.geomean);
-  const winner = candidates[0] || null;
+  const selected = STRATEGY ? STRATEGY.select() : null;
+  const winner = STRATEGY ? selected && STRATEGY.winnerOf(selected) : candidates[0] || null;
   const improved = !!(winner && winner.geomean > cumulative * (1 + MIN_IMPROVE));
   // Separate question from `improved`: is the SEARCH advancing, not did it beat the incumbent. The
   // `bestSeen > 0` guard keeps round 1 deciding on `improved` alone; from then on bestSeen >= cumulative
@@ -3261,7 +4195,10 @@ Return ONLY the worker_result.json structure as StructuredOutput.` +
   let installed = false;
 
   // --- (e) Commit the winner into the canonical workspace ---------------
-  if (improved) {
+  // A strategy records its winner instead (a mega candidate tree is the artifact; nothing is applied).
+  if (STRATEGY) {
+    STRATEGY.recordWinner(winner, improved);
+  } else if (improved) {
     // eikos v2 E1 (R4 round-4 / Astra re-review #4): ABORT-AND-QUARANTINE replaces the round-3
     // restore-and-continue recovery, so there is NO pre-attempt snapshot/capture op here. A restore could
     // not be proven safe against a possibly-still-live committer (Astra defect #1), and a filename snapshot
@@ -3469,13 +4406,19 @@ re-check is not required.) Return JSON {committed, current_best_diff, note}.`;
       roundsCommitted += 1;
       installed = true;        // the winner is now the installed incumbent artifact
 
-      // --- (f) Re-profile the new best ------------------------------------
-      profileSummary = await agentT(
-        roleAgent('profile_engineer', 'reprofile', 'Re-profile the new best and explain the bottleneck shift.', {
-          WORKSPACE: CANONICAL, EVAL_DIR, SKILL_DIR: WORKFLOW_DIR, GPU_ID: GPU_POOL, ROUND: round,
-          COMMANDMENT, PREVIOUS_METRICS: profileSummary,
-        }),
-        { phase: 'Optimize', label: `reprofile r${round}`, schema: PROFILE_SCHEMA });
+      // --- (f) Re-profile the new best (only with args.profile='on') -------
+      if (PROFILE_ON) {
+        if (FAST_MODE && (dispatched >= BUDGET || round >= MAX_ROUNDS)) {
+          log(`  [fast_mode] last round (${round}) -- skipping the re-profile.`);
+        } else {
+          profileSummary = await agentT(
+            roleAgent('profile_engineer', 'reprofile', 'Re-profile the new best and explain the bottleneck shift.', {
+              WORKSPACE: CANONICAL, EVAL_DIR, SKILL_DIR: WORKFLOW_DIR, GPU_ID: GPU_POOL, ROUND: round,
+              COMMANDMENT, PREVIOUS_METRICS: profileSummary, ...COUNTER_INPUTS,
+            }),
+            { phase: 'Optimize', label: `reprofile r${round}`, schema: PROFILE_SCHEMA });
+        }
+      }
     } else {
       // eikos v2 E1 (R4 round-4 / Astra re-review #4): ABORT-AND-QUARANTINE (replaces round-3 recovery). The
       // round was `improved` and a commit was attempted under ROUTING_ON, but it FAILED or is AMBIGUOUS —
@@ -3579,7 +4522,8 @@ re-check is not required.) Return JSON {committed, current_best_diff, note}.`;
   // run that keeps re-finding the same uninstallable 2x candidate still stagnates and stops. When routing
   // is OFF, `installed === improved` (every improved round advances), so this reduces to the legacy
   // `madeProgress || improved` and the default non-routed behavior is preserved exactly.
-  if (madeProgress || installed) { noImprove = 0; } else { noImprove++; }
+  if (STRATEGY) STRATEGY.roundCounters(turns, improved);
+  else if (madeProgress || installed) { noImprove = 0; } else { noImprove++; }
   if (EIKOS_SHADOW_ON) {
     // Measured facts only. The commit agent's own return is not captured by the lane, so a commit is
     // recorded as "not_captured", never inferred from the tracked incumbent value.
@@ -3591,7 +4535,13 @@ re-check is not required.) Return JSON {committed, current_best_diff, note}.`;
   }
 
   // --- update cross-round memory (insight blackboard + hypothesis ledger)
-  const mem = await agentT(
+  // A strategy persists its own round and candidate state; a non-empty return is the reason to stop.
+  const strategyStop = STRATEGY ? await STRATEGY.memory(round, turns, selected, improved) : '';
+  if (strategyStop) {
+    stopReason = strategyStop;
+    break;
+  }
+  const mem = STRATEGY ? null : (FAST_MODE && (dispatched >= BUDGET || round >= MAX_ROUNDS)) ? null : await agentT(
     roleAgent('tech_lead', 'update_memory', 'Distill durable insights + update the hypothesis ledger.', {
       EVAL_DIR, ROUND: round, SKILL_DIR: WORKFLOW_DIR,
       ROUND_RESULTS: clean.map(r => ({ id: r.d.id, title: r.d.title, specialty: r.d.specialty,
@@ -3657,7 +4607,7 @@ re-check is not required.) Return JSON {committed, current_best_diff, note}.`;
       });
     }
   }
-  history.rounds.push({
+  if (!STRATEGY) history.rounds.push({
     round,
     directions: directions.map(d => ({ id: d.id, title: d.title, specialty: d.specialty,
       learned_refs: d.learned_refs || [] })),
@@ -3668,6 +4618,11 @@ re-check is not required.) Return JSON {committed, current_best_diff, note}.`;
     improved, cumulative,
   });
   log(`Round ${round} done. winner=${winner ? winner.source + ' ' + winner.geomean.toFixed(2) + 'x' : 'none'}, cumulative=${cumulative.toFixed(2)}x, noImprove=${noImprove}`);
+  // A strategy keeps every round's artifacts (its candidates' Verify evidence) and ends on its stop rule.
+  if (STRATEGY) {
+    if (STRATEGY.stop(round, turns, selected)) break;
+    continue;
+  }
 
   // Issue #429: reclaim superseded heavy copies after each round, then CONTINUE optimizing.
   // Disk pressure must never abort the loop — reclaim (and under pressure, --force-heavy) only.
@@ -3697,21 +4652,39 @@ re-check is not required.) Return JSON {committed, current_best_diff, note}.`;
         required: ['ok'] } });
 }
 
+if (STRATEGY) {
+  const r = await STRATEGY.afterLoop();
+  if (r) return r.exit;
+}
+
 // ===========================================================================
 // PHASE: Final report (TechLead)
 // ===========================================================================
 phase('Report');
 const report = await agentT(
-  roleAgent('tech_lead', 'report', 'Write the final report and the cumulative final patch.', {
+  roleAgent('tech_lead', 'report', 'Write the final report and the cumulative final patch.' +
+    (UT_MR ? ' Multi-GPU job: copy each case\'s per-rank baseline times and alignment from ' +
+      'BASELINE_PER_CASE (rank_ms, alignment) into its per_case row (baseline_rank_ms, alignment) when ' +
+      'they are there; a case with only the merged time keeps it.' : ''), {
     EVAL_DIR, WORKSPACE: CANONICAL, SKILL_DIR: WORKFLOW_DIR,
     HISTORY: history, FINAL_WINNER: finalWinner, BASELINE_PER_CASE,
     BASELINE_GEOMEAN_MS, CUMULATIVE_SPEEDUP: cumulative,
+    ...MR_INPUTS,
   }),
-  { phase: 'Report', label: 'tech_lead:report', schema: REPORT_SCHEMA });
+  { phase: 'Report', label: 'tech_lead:report', schema: UT_MR ? REPORT_SCHEMA_MR : REPORT_SCHEMA });
 
 // ===========================================================================
 // PHASE: Director validation + arbitration
 // ===========================================================================
+// mode=mega: the deliverable is what the code installed in CANONICAL, written by code (empty when nothing held at
+// the final re-measure); the report agent does not pick a patch (MoE 12-06: a report shipped an unverified lane head).
+if (MEGA && report) {
+  const fp = `${EVAL_DIR}/final_patch.diff`, ed = megaEditable().map(shq).join(' ');
+  const root = `$(git -C ${CANONICAL} rev-list --max-parents=0 HEAD | tail -n 1)`;
+  await megaRun(`${ed ? megaDelivDiff(`git -C ${CANONICAL}`, root, 'HEAD') : `git -C ${CANONICAL} diff --binary ${root} HEAD`} > ${fp}`,
+    'mega:patch');
+  Object.assign(report, { final_patch: fp, final_speedup_geomean: cumulative });
+}
 phase('Validate');
 const validation = await agentT(
   roleAgent('director', 'validate', 'Independently validate the final patch vs the TRUE baseline.', {
@@ -3722,8 +4695,33 @@ const validation = await agentT(
     ...(HAS_WORKLOAD && report && report.final_speedup_weighted != null
         ? { TECH_LEAD_REPORTED_WEIGHTED: report.final_speedup_weighted } : {}),
     BASELINE_TIMING: BASELINE_PER_CASE,
+    ...MR_INPUTS,
   }),
-  { phase: 'Validate', label: 'director:validate', schema: VALIDATE_SCHEMA });
+  { phase: 'Validate', label: 'director:validate', schema: UT_MR ? VALIDATE_SCHEMA_MR : VALIDATE_SCHEMA });
+
+// Multi-rank receipt (A01). The director reports the merged time of every timed case (the baseline
+// leg always, the candidate leg once a candidate was produced), plus each rank's time and the
+// alignment method when the UT reports them. Neither an incomplete receipt nor missing per-rank detail
+// changes validation_status: what is missing goes into arbitration_note and timing_receipt_gap. The
+// lane returns the director's receipt when it has the merged times, else the Benchmark's baseline
+// record, else null.
+let TIMING_RECEIPT = null;
+let RECEIPT_GAP = '';
+if (UT_MR) {
+  RECEIPT_GAP = validation ? receiptGap(validation.timing_receipt, RANKS, !!finalWinner)
+    : 'the director returned no validation';
+  const note = validation && !RECEIPT_GAP ? receiptNote(validation.timing_receipt, RANKS, !!finalWinner) : '';
+  const missing = [RECEIPT_GAP, note].filter(Boolean).join('; ');
+  if (validation && missing) {
+    validation.arbitration_note = `${validation.arbitration_note ? `${validation.arbitration_note} ` : ''}` +
+      `[lane] ${RANKS}-GPU job, per-rank receipt incomplete: ${missing}; merged times used.`;
+    log(`Validate note: ${RANKS}-GPU job, ${missing}; validation_status unchanged.`);
+  }
+  if (!RECEIPT_GAP && note) RECEIPT_GAP = note;
+  TIMING_RECEIPT = validation && !receiptGap(validation.timing_receipt, RANKS, !!finalWinner)
+    ? validation.timing_receipt
+    : (!BENCH_RANK_GAP ? benchReceipt(BASELINE_PER_CASE, RANKS, bench.rank_timing_source) : null);
+}
 
 const finalGeomean = validation ? validation.director_verified_speedup_geomean : cumulative;
 // PRIMARY headline: the time-weighted speedup when workload-aligned, else the geomean (unchanged).
@@ -3763,7 +4761,8 @@ if (!kbGate && UPDATE_EXPERIENCE_ON && kbAccepted && Number.isFinite(finalPrimar
       roleAgent('update_experience', 'Validate',
         'Curate one distilled learned card from this lane\'s verified win (ADD-only, measured evidence, ' +
         'ratios not wall-clock; record the pitfalls hit; total-then-per-direction for a stacked win).', {
-          SCOPE: 'lane', LEARNED_DIR, SKILL_DIR: WORKFLOW_DIR, EVAL_DIR,
+          SCOPE: MEGA ? 'mega' : 'lane', LEARNED_DIR, SKILL_DIR: WORKFLOW_DIR, EVAL_DIR,
+          ...(MEGA ? { LADDER: megaLadder, BOARD: `${EVAL_DIR}/board.md` } : {}),
           PERF_KNOWLEDGE_DIR: KERNEL_KNOWLEDGE_DIR,
           CURATION_ISOLATE: GPU_FAMILY.isolate ? 'true' : 'false',
           REQUIRED_PLATFORMS: GPU_FAMILY.isolate ? [GFX] : [],
@@ -3844,7 +4843,8 @@ if (KB_WRITE_OK && GFX && Number.isFinite(finalPrimary) && finalPrimary > 1.0) {
   // IDEA, and only a warm start supplies a real one: a round title is free-form per run, so kebabbing
   // it would mint a unique label every time and group nothing. Unlabeled is honest — resolve treats
   // such an entry as its own direction, and a curation pass assigns the shared label later.
-  const winnerDirection = kebab(warm_start.direction || '');
+  const winnerDirection = MEGA ? megaDirection(megaDelivered.fast && megaDelivered.fast.n)
+    : kebab(warm_start.direction || '');
   const metricKind = HAS_WORKLOAD ? 'time_weighted' : 'geomean';
   // Commas separate the list, so a case name may not contain one.
   const caseNames = (bestPerCase || []).map(c => c && String(c.name || '').replace(/,/g, ';'))
@@ -3861,7 +4861,7 @@ if (KB_WRITE_OK && GFX && Number.isFinite(finalPrimary) && finalPrimary > 1.0) {
     : KB_MODE === 'store'
       ? `write-remote --plane local --store ${JSON.stringify(KB_STORE_DIR)}${KB_VERSION_FLAG}`
       : 'write';
-  kb_written = await agentT(
+  const kbWrite = (finalPatch, finalPrimary, winnerDirection) => agentT(
     `You are the experience writer. Run EXACTLY this command (it applies its own gates and prints a ` +
     `single-line JSON) and return that JSON verbatim as StructuredOutput. If the command errors, return ` +
     `{"written": false, "reason": "io_error"}` +
@@ -3882,6 +4882,11 @@ ${OP_SPEC.dtype ? ` \\\n  --precision ${JSON.stringify(String(OP_SPEC.dtype))}` 
 ${warm_start.exp_dir ? ` \\\n  --parent ${JSON.stringify(warm_start.exp_dir)}` : ''}
 \`\`\``,
     { phase: 'Validate', label: 'kb:write', schema: WARMSTART_WRITE_SCHEMA });
+  kb_written = await kbWrite(finalPatch, finalPrimary, winnerDirection);
+  const fz = MEGA && megaDelivered.fused;   // mode=mega: the most fused version that beats the baseline, its own entry
+  if (fz && fz.score > 1.0) {
+    log(`[kb] fused entry: ${JSON.stringify(await kbWrite(fz.patch, fz.score, megaDirection(fz.n)))}`);
+  }
   const remoteWrite = (kb_written && kb_written.remote) || null;
   if (remoteWrite) {
     log(remoteWrite.written
@@ -3935,11 +4940,17 @@ return {
   // host_bound/unprimed float as a clean device-time win. 'not_applicable' = this lane's own baseline
   // ratio, no frozen-oracle receipt behind it.
   timing_basis: validation ? validation.timing_basis || 'unknown' : 'unknown',
+  // UT-module multi-GPU tasks only (UT_MR; any other return has none of these keys): the per-rank
+  // timing receipt (A01) and, when the director's was missing or incomplete, why ('' when complete).
+  ...(UT_MR ? { gpus_per_job: RANKS, timing_receipt: TIMING_RECEIPT, timing_receipt_gap: RECEIPT_GAP } : {}),
   rounds: report ? report.rounds : round,
   budget_used: dispatched,
   budget_total: BUDGET,
   report_path: report ? report.report_path : `${EVAL_DIR}/tech_lead_report.md`,
   final_patch: report ? report.final_patch : `${EVAL_DIR}/final_patch.diff`,
+  // mode=mega: whether code installed a version that held at the final re-measure, and the most fused one beside it.
+  ...(MEGA ? { mega_deliverable: !!finalWinner,
+    ...(megaDelivered.fused ? { final_fused_patch: megaDelivered.fused.patch } : {}) } : {}),
   // null when the step was off, or the run earned nothing worth a card.
   // Which condition actually ended the loop. RECORDED, not inferred: on the previous campaign this
   // existed only in the driver's return value, which the caller sees after ALL its kernels finish —

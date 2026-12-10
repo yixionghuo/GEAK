@@ -4,9 +4,10 @@ A deterministic **Workflow** (JS-orchestrated multi-agent pipeline) that optimiz
 speed of a GPU kernel directory — a single kernel, several kernels fused together, or an end-to-end
 vLLM / SGLang model — on AMD Instinct MI-series accelerators (MI300X / MI300A / MI308X / MI325X on
 CDNA3 gfx942, and MI350X / MI355X on CDNA4 gfx950) **and the validated Radeon AI PRO R9700
-product on gfx1201**.
+product on gfx1201**, plus the **Radeon Pro W7900 on gfx1100** (RDNA3; other gfx1100 boards are refused).
 The card is detected on-box (`rocminfo`), not assumed. On gfx1201, agents must follow `knowledge/amd_rdna4.md`
-(wave32, WMMA) rather than Instinct MFMA/wave64 tables. The
+(wave32, WMMA) rather than Instinct MFMA/wave64 tables; on the W7900 they follow `knowledge/amd_rdna3.md`
+(wave32, gfx11 WMMA, no FP8/MX, roofline `calibrated-w7900` from the published W7900 peaks). The
 budget loop, round fan-out, and verification are **JS control flow**, while every judgement call is made
 by an agent returning **structured JSON**.
 
@@ -39,8 +40,8 @@ by an agent returning **structured JSON**.
   `verify_engineer`, and `integrator`.
 
 ## Pipeline
-`Setup → Analyze+Roadmap → Benchmark(COMMANDMENT+baseline) → Baseline Profile → [Research (opt-in)] →`
-`LOOP[ Plan round → (Optimize ‖ Verify, pipelined) → Integrate → Commit winner → Re-profile → Update memory ] →`
+`Setup → Analyze+Roadmap → Benchmark(COMMANDMENT+baseline) → [Baseline Profile (profile=on)] → [Research (opt-in)] →`
+`LOOP[ Plan round → (Optimize ‖ Verify, pipelined) → Integrate → Commit winner → [Re-profile (profile=on)] → Update memory ] →`
 `Final Report → Director Validation`.
 
 Each round's winner is committed into the canonical workspace, so the next round builds on the
@@ -75,6 +76,9 @@ Workflow({
                                //           cumulative best for a round winner to be committed
     deep_cost: 2,              // optional, default 2: budget cost of one deep_explore direction
                                //           (heavyweight; always runs in its own dedicated round)
+    max_rounds: 0,             // optional, default 0 = no cap: hard cap on optimization rounds
+    fast_mode: "false",        // optional: "true" for time-boxed runs (see "Time-boxed runs")
+    engineer_minutes: 6,       // optional, fast_mode only: wall-clock time box per optimize engineer
     gpu_ids: "0",              // optional, comma-separated, default "0"
     gpus_per_job: 1,           // optional: GPUs each GPU command needs; detected from the task's
                                //   test when unset (see "Multi-GPU jobs"); >1 leases N of gpu_ids
@@ -83,9 +87,14 @@ Workflow({
     exp_root: "",              // optional, output root; default = sibling "exp/" next to workflow_dir
     eval_dir: "",              // optional, override the output dir for this single run
     apply_to_original: "false",// optional; if "true", write the validated patch back to kernel_path
+    gpu_perf_level: "",        // optional: the amdgpu perf level the operator set (GEAK never sets it).
+                               //   On the W7900 only, with profile: "on", "profile_standard" or
+                               //   "stable_std" gives the lanes COUNTER_GUIDANCE=gfx1100-safe-set;
+                               //   otherwise "unavailable".
     // --- mode dispatch (kernel_workflow.js is the single ENTRY POINT / dispatcher) ---
     mode: "optimize",          // optional: "optimize" (default, edit an existing kernel) | "author"
                                //   | "bakeoff" (try several backend languages, keep the fastest)
+                               //   | "mega" (multi-rank operator lanes; see "Mega mode")
     target_language: "triton", // author mode: triton (always) | flydsl | hip | ck — the language to write
     backends: ["hip","triton","flydsl"], // bakeoff: EXTRA rewrite languages to race (empty = auto-discover).
                                //   ADDITIVE only: the incumbent (input kernel's own) language ALWAYS
@@ -100,6 +109,8 @@ Workflow({
                                //   unweighted geomean is kept as a secondary diagnostic). Correctness is
                                //   unaffected (it stays on the frozen immutable oracle).
                                //   Also accepted as op_spec.workload_path, or op_spec.workload (inline).
+    profile: "off",            // optional, default "off": no baseline profile, no re-profile, no engineer
+                               //   self-profiling. "on" restores the profile_engineer phases.
     // --- Deep Research Agent (DRA) — opt-in web-grounded research phase before the optimize loop ---
     dra_enabled: "false",      // optional, default "false" (OFF → behavior byte-identical). "true" runs
                                //   the Research phase after Profile / before the optimize loop.
@@ -144,11 +155,84 @@ be read, or `gpu_ids` holds fewer than N GPUs, the lane logs a warning with the 
 single-GPU; pass `gpus_per_job` and enough `gpu_ids` to run it on N GPUs. What an e2e extraction
 captured from the server (selection traces, shape captures) is not scanned.
 
+A multi-rank UT task from the e2e UT module declares its GPU count (`required_gpu_count` in
+`run/requested_kernel.json` / `run/RETURN.json`, `capabilities.multi_rank.world_size` in `meta.json`),
+and Setup takes that count as it is. Give such a task at least that many `gpu_ids`: its UT starts its
+own ranks and ends with an environment error (exit 2) on fewer GPUs. For these tasks the lane uses
+the task's whole-UT limit (`meta.timeouts.total_s`, 3600 s when unset) as `GEAK_GPU_RUN_TIMEOUT`,
+Benchmark, Report and Validate carry each rank's time and the alignment method, and the return adds
+`gpus_per_job`, `timing_receipt` and `timing_receipt_gap`.
+
 `gpus_per_job`, `job_gpu_ids` (one fixed group) or `op_spec.resource` override the detection; an
 override that `gpu_ids` cannot hold stops the run. Group
 leases share the per-GPU lock files with single-GPU jobs, are acquired all-or-nothing, and are killed
 after `GEAK_GPU_RUN_TIMEOUT` seconds (default 900). Supported in `optimize` and `author` modes;
 `bakeoff` rejects multi-GPU jobs.
+
+### Time-boxed runs (`fast_mode`, opt-in)
+For workshops and demos where the whole run has to fit in ~20 minutes. Most of a run's gain usually
+comes early in the first round; `fast_mode` cuts the parts that only pay off in long runs:
+- after the last round (budget used up or `max_rounds` reached) the re-profile and the cross-round
+  memory update are skipped, since nothing reads them;
+- each optimize engineer gets a wall-clock time box (`engineer_minutes`, default 6) and stops early
+  when its last three attempts together gain < 3%.
+
+A setup that works well for a single kernel:
+```
+budget: 2, max_rounds: 1, fast_mode: "true", engineer_minutes: 6
+```
+Two directions run in parallel in one round; the integrator can still merge them. Shipping a ready
+correctness/benchmark harness in `kernel_path` saves the benchmark engineer from writing one
+(5–7 min). Measured on an fp32 1024³ GEMM (HIP, MI300X): ~20 min end to end at 4.3x, versus
+~107 min at 5.2x for a default budget-3 run.
+
+### Mega mode (multi-rank operators)
+`mode="mega"` optimizes an operator that runs on several GPUs at once (an EP MoE layer, a TP attention
+block) toward one fused kernel per rank, and keeps faster, less fused versions as well. It is a search strategy
+on the lane's one round loop (`MEGA_STRATEGY` in `kernel_lane.js`); Setup, Benchmark, Report and Validate are
+the lane's own multi-GPU phases. Design and evidence: `docs/mega/LEAN.md`.
+
+- **Lanes.** Each round up to `mega_directions` (default 2) deep_engineer lanes run in parallel, each a whole
+  attempt at the operator on its own git tree that persists across rounds; an author works a full window
+  (`mega_turn_s`) and continues from its own notes. Round 1 may be wider and shorter (`mega_directions_r1`,
+  `mega_turn_s_r1`). The tech_lead plans; one lane always aims at the fusion target.
+- **Board.** Every agent appends measured facts to `EVAL_DIR/board.md` and reads it by entry heading.
+- **Gates in code.** A new best or a new lowest launch count is measured beside the author's next turn: with the
+  benchmark's A/B commands (and `ab_regex` for the UT's timing line) the fixed script `scripts/mega_ab.py` times the
+  deliverable (if it reads no timing, verify measures instead) and verify_engineer adds
+  launches, graph replay and rules; `megaGate` decides (correctness, the task's rules, precision per output when the UT prints it, graph replay,
+  paired A/B beyond the null noise,
+  floors, launches). A positive control calibrates the measurement first.
+- **Fusion ladder and delivery.** The best verified version per launch count is kept. At the end a fixed script
+  (`scripts/mega_ab.py`) re-measures up to three finalists (a head it already timed at verify gets only its pairs
+  again, pooled with them); code installs the fastest that holds
+  (`final_patch.diff`) and exports the most fused one that beats the baseline (`final_fused_patch.diff`).
+- **Experience store.** mega uses the lane's store like `optimize` does. WarmStart reads stored versions of this
+  operator (`target_language` defaults to `mega`); each becomes a seed lane `kb_*` verified in the run like any head,
+  so a repeated task starts at its best known version and cannot deliver below it. At the end both deliverables are
+  written back, labelled by launch count (`mega-<n>-launch`), and update_experience curates a card (`SCOPE=mega`).
+  Prose knowledge (learned and method cards) is not passed: across four cases on two GPUs it showed no measured gain.
+  `warm_start=off` gives a cold run.
+- **Region UT.** A caller with a fixed UT task dir (KernelFusion, the e2e kernel track) passes `region_ut` (it is also
+  the `kernel_path` when none is given). One agent reads the UT before Setup and fills the task text, target and
+  floors the caller did not pass (`knowledge/mega/mega_region_ut.md`); the UT itself is never changed. The result
+  carries `mega_deliverable` (a version held at the final re-measure) and `final_fused_patch` when there is one.
+- **Time.** Pass `deadline_epoch`. Without it mega reads the clock at round 1 and stops after
+  `mega_time_budget_s` (default 28800, 8 h), with a warning in the log.
+- **State.** With `state_dir` the lane registry is written every round; `mega_resume_state=true` continues it.
+
+```
+Workflow({ scriptPath: "<WF_DIR>/kernel_workflow.js", args: {
+  mode: "mega", kernel_path: "<op task dir>", workflow_dir: "<WF_DIR>",
+  gpu_ids: "0,1,2,3,4,5,6,7", gpus_per_job: 8, deadline_epoch: <unix s>, budget: 99,   // time ends it
+  target_guards: ["t64"], regression_floor_by_guard: { t32: 0.98 },
+  state_dir: "<dir>",                       // optional: lane registry + resume
+}})
+```
+
+Other args: `mega_turn_s` (10800), `mega_final_reserve_s` (2700), `mega_pairs` (4), `mega_time_budget_s` (28800),
+`mega_error_ratio` (1.25: a candidate's per-output error may exceed the baseline's by this factor or 5% of the task's
+tolerance), `positive_control` (`{how, expected_pct_lo, expected_pct_hi}`; a device-side delay by default).
 
 ### Deep Research Agent / Research phase (NEW, opt-in)
 `dra_enabled="true"` inserts a **`Research` phase AFTER Profile and BEFORE the optimize loop** (so the
@@ -216,6 +300,90 @@ in the sibling **`kernel_lane.js` worker**:
      `knowledge/learned/README.md`). In bake-off this runs **once, centrally** — the lanes are launched
      with `update_experience: 'off'`, and the lesson worth keeping is the cross-language routing outcome
      the dispatcher alone can see.
+
+### Config-aware operator family (opt-in)
+`config_aware: "true"` (or `"on"`) optimizes several configurations of one operator, such as the
+`M` buckets of one GEMM, in one call. Every other value, including absent, leaves the optimize,
+author and bakeoff paths above unchanged, including the `kernel_path` requirement.
+
+Pass the family as `args.family_spec`, an already-parsed object (not a path or a JSON string). The
+dispatcher validates it before starting anything, asks `roles/operator_family_planner.md` once for
+groups and a strategy hint per group, then runs **one unchanged `kernel_lane.js` per config**. All
+lanes start together over `gpu_ids` (one GPU id per lane, concurrency `min(configs, gpu_ids)`; one id
+serializes them), exactly like bake-off lanes. A group is a hint in each lane's `task`; it never
+merges configs into one kernel, and the TechLead may drop it after profiling. An invalid plan falls
+back to one group per config. A lane that throws or returns a malformed result is recorded and its
+siblings finish.
+
+```
+Workflow({ scriptPath: "<WF_DIR>/kernel_workflow.js", args: {
+  workflow_dir: "<WF_DIR>",
+  config_aware: "true",
+  gpu_ids: "0,1,2",
+  eval_dir: "/abs/exp/family_gemm_n2048_k1024",   // optional; default <exp_root>/family_<family_id>_<time>_<pid>
+  family_spec: {
+    schema_version: 1,
+    family_id: "gemm_n2048_k1024",
+    operator: "gemm",
+    deployment: { architecture: "Qwen3NextForCausalLM", tensor_parallel_size: 4, signature_axes: ["M", "N", "K"] },
+    target: { expected_gfx: "gfx950", expected_target: "unknown" },   // optional expectation; each lane still detects on-box
+    defaults: { mode: "optimize", target_language: "triton", budget: 6 },
+    configs: [
+      { id: "m1", kernel_path: "/abs/tasks/gemm_m1",
+        op_spec: { op_kind: "gemm", dtype: "bf16", shapes: { M: 1, N: 2048, K: 1024 } },
+        signature: [1, 2048, 1024],
+        contract: { semantics: { precision: "bf16" }, graph: { capture_safe: true } } },
+      { id: "m16", kernel_path: "/abs/tasks/gemm_m16",
+        op_spec: { op_kind: "gemm", dtype: "bf16", shapes: { M: 16, N: 2048, K: 1024 } },
+        signature: [16, 2048, 1024],
+        contract: { semantics: { precision: "bf16" }, graph: { capture_safe: true } },
+        incumbent: { source_file: "gemm_n2048_k1024_m16.py" } },
+      { id: "prefill", kernel_path: "/abs/tasks/gemm_prefill",
+        op_spec: { op_kind: "gemm", dtype: "bf16", shapes: { M: 4096, N: 2048, K: 1024 } },
+        signature: [4096, 2048, 1024],
+        overrides: { mode: "author", target_language: "flydsl", budget: 4 } },
+    ],
+  },
+}})
+```
+
+Rules the dispatcher enforces:
+- Lane arguments resolve as `configs[].overrides` → `family_spec.defaults` → the lane default. Only
+  `mode`, `target_language`, `budget`, `gpu_mode`, `task`, `use_learned_kb`, `update_experience`,
+  `warm_start` and `apply_to_original` are accepted there (`defaults` may also carry `gpu_ids`, used
+  when the call has none). Parent `mode`, `target_language`, `budget`, `task` and the KB switches are
+  ignored on this path and logged. `target_language` must resolve for every config: it selects the
+  warm-start KB page, so the lane's `triton` default is not inherited.
+- `mode` is `optimize` or `author` per config. Parent `mode: "bakeoff"` is rejected.
+- `apply_to_original` is always `"false"`; any other value is rejected. Each lane writes only to
+  `<eval_dir>/configs/<id>`.
+- `signature` (when given) must match `deployment.signature_axes` in rank. The planner may not group
+  configs whose `contract.semantics` or `contract.graph` differ.
+- Budget is per config: N configs cost about N lane budgets. `family_plan.json` records the
+  per-config budgets and their total.
+- The planner reads the learned KB only when no config sets `use_learned_kb: "false"` and the
+  expected GPU family is not isolated (it receives `LEARNED_KB: on|off`, like the lane roles).
+
+A config is `optimized` only when its lane returns `validation_status: "accepted"` and a primary
+speedup above 1.0. Other statuses are `accepted_no_improvement`, the lane's own terminal statuses
+(`flagged`, `author_failed`, `no_baseline`, `failed`), `not_accepted` (any other lane status),
+`lane_failed` (the lane threw) and `invalid_result` (malformed return). The run writes, and returns
+as the same objects:
+
+| File | Content |
+|---|---|
+| `family_plan.json` | groups, strategy hints, planner or fallback source, report order, GPU pool, budget policy |
+| `family_results.json` | one normalized record per config, summary counts, family aggregate |
+| `family_report.md` | config table, plan, results, selection, aggregate, KB outcomes, failures (rendered by the writer from the two JSON files; the JSON is authoritative) |
+| `implementation_catalog.json` | `optimized` configs under `implementations`, every other config under `fallback` (`incumbent` when one was supplied, else `stock`) |
+
+The catalog covers each config's own exact signature only (no ranges), points at the lane's
+`final_patch.diff`, and sets `deployment_ready: false` and `speedup_vs_incumbent: null`: no incumbent
+and no sibling config is executed in this version, and cross-config evaluation is reported as
+`unsupported`. The family aggregate is the geomean of per-config speedups over accepted configs, and
+only when they share one metric kind and one known `timing_basis`; otherwise it is `null` with the reason.
+Unless `llm_stats: "false"`, the family eval dir also gets one token/time/cost run report under
+`reports/` and `report/` that nests every lane's agent timeline, as bake-off does.
 
 ### Learned knowledge (every run, not just bake-off)
 `kernel_lane.js` curates a card at the end of **every** lane run that earned a measured win — standalone,
@@ -298,29 +466,38 @@ Director/TechLead/Engineer orchestration is identical.
 
 ## Files
 ```
-kernel_workflow.js     ENTRY POINT / dispatcher (mode=optimize|author -> kernel_lane; mode=bakeoff -> multi-language bake-off)
-kernel_lane.js         single-language WORKER (the deterministic optimize/author pipeline; called per lane)
+kernel_workflow.js     ENTRY POINT / dispatcher (mode=optimize|author|mega -> kernel_lane; mode=bakeoff -> multi-language bake-off;
+                       config_aware=true -> one kernel_lane per operator-family config)
+kernel_lane.js         single-language WORKER (the deterministic optimize/author pipeline; called per lane), and its mode=mega
+                       strategy (multi-rank author lanes on the shared round loop; docs/mega/LEAN.md)
+roles/_fragments/*_mega.md  what mode=mega changes in each role (sections replace the role's same-named ones)
+tests/test_mega.js     mode=mega gates, calibration, lane plan, verify, finalist (`node tests/test_mega.js`)
 kernel_workflow_bmk.js batch orchestrator (runs kernel_lane on a list of kernels, one batch per GPU)
 roles/               director, tech_lead, engineer, deep_engineer (deep_explore),
                      author_engineer, benchmark_engineer, profile_engineer,
                      verify_engineer, integrator, oracle_freezer (bake-off freeze),
                      update_experience (learned-card curation, every run),
-                     researcher (DRA, opt-in)
+                     researcher (DRA, opt-in),
+                     operator_family_planner (config_aware grouping + strategy hints)
 knowledge/           optimization_strategies, hip/triton/wrapper, profiling_guide,
                      amd_instinct (CDNA gfx942/gfx950), amd_rdna4 (RDNA4 gfx1201),
-                     self_monitoring, geomean_levers
+                     self_monitoring, geomean_levers; for mode=mega also mega/measure.md
 knowledge/learned/   distilled experience cards (ADVISORY priors; each card self-describing via its
                      discovery header, INDEX.md GENERATED from them; written by the
                      TechLead update_experience step at the end of EVERY run). This sink is
                      kernel-gated (frozen-baseline isolated A/B); e2e-gated lessons stay in
                      e2e_workflow/knowledge/learned/ and cite these cards -- see learned/README.md
 scripts/             gpu_lock.sh (single-GPU, pool and multi-GPU group leases), gpu_lease.py (the
-                     group lease manager), sweep_orphan_leases.sh, profile_kernel.sh,
+                     group lease manager), sweep_orphan_leases.sh, stop_lane_work.py (stops and
+                     blocks a failed lane's leftover GPU work), profile_kernel.sh,
                      kb.py ... index      (regenerate a learned/INDEX.md from the cards' discovery
                      frontmatter; sink-agnostic -- takes the dir, so it also serves
                      e2e_workflow/knowledge/learned; `--check` for CI), test_learned_index.js (its guard),
                      test_mode_dispatch.js (regression guard: mode dispatch + bake-off lane
-                     routing; stubs the runtime, no GPU/agent — `node scripts/test_mode_dispatch.js`)
+                     routing; stubs the runtime, no GPU/agent — `node scripts/test_mode_dispatch.js`),
+                     test_config_aware.js (same harness for the config_aware family path)
+                     multi_rank_analysis/ (per-rank trace/counter aggregation for mode=mega),
+                     mega/replay_runs.js (re-decide finished mega runs with today's gates, no GPU)
 ```
 The bake-off references e2e's `op_benchmarker` role + `harness_lib.py` **in place** at
 `../e2e_workflow/` (single source, no copy).

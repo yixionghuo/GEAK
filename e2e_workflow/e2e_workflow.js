@@ -2981,7 +2981,7 @@ const fenced = (p, a, label) => p.then(async (r) => { if (r == null) await fence
   async (e) => { await fenceLane(a, label); throw e; });
 async function fastBoundedWorkflow(ref, wfArgs, label) {
   if (laneWindowShort(`nested kernel workflow ${label || ''}`)) return null;
-  wfArgs = { ...wfArgs, ...(await laneDeadlineArgs(label, 'HeadKernel')) };
+  wfArgs = megaLaneFit({ ...wfArgs, ...(await laneDeadlineArgs(label, 'HeadKernel')) });
   // noteKernelKB returns `r` unchanged, so the caller's null-guards are untouched.
   const p = workflow(ref, laneArgs(wfArgs)).then((r) => noteKernelKB(r, label));
   const ablCap = ABL('B4') && ABL_NESTED_CAP_MS != null ? ABL_NESTED_CAP_MS : null;
@@ -3000,7 +3000,7 @@ async function fastBoundedWorkflow(ref, wfArgs, label) {
 // Milestone lanes: the trace-replay reserve bound alone.
 async function reserveBoundedWorkflow(ref, wfArgs, label) {
   if (laneWindowShort(`nested kernel workflow ${label || ''}`)) return null;
-  wfArgs = { ...wfArgs, ...(await laneDeadlineArgs(label, 'Milestone')) };
+  wfArgs = megaLaneFit({ ...wfArgs, ...(await laneDeadlineArgs(label, 'Milestone')) });
   const p = workflow(ref, laneArgs(wfArgs)).then((r) => noteKernelKB(r, label));
   const capMs = laneReserveCapMs();
   if (typeof setTimeout !== 'function' || !(capMs > 0)) return fenced(p, wfArgs, label);
@@ -3466,6 +3466,36 @@ const KF_COOPT_DIR = `${WORKFLOW_DIR}/knowledge/kernel_fusion_skills/co-optimiza
 const KF_KERNEL_SKILL = `${WORKFLOW_DIR}/knowledge/kernel_fusion_skills/fusion-kernel/SKILL.md`;
 // How to write an L3 MegaKernel: a link the operator replaces with the Mega skill's address or file.
 const KF_MEGA_SKILL = String(A.kf_mega_skill || `${KF_COOPT_DIR}/MEGA_SKILL_LINK.md`);
+// args.kf_mega_mode=true: an L3 MegaKernel region's lane is kernel_lane.js mode=mega on its region UT (region_ut);
+// mode=mega reads the UT itself. args.kf_mega_args (an object) adds mode=mega args, e.g. mega_directions;
+// only mega_* keys pass, so it cannot override the lane's GPUs, budget or paths.
+const KF_MEGA_MODE = String(A.kf_mega_mode || 'false') === 'true';
+const KF_MEGA_ARGS = Object.fromEntries(Object.entries(A.kf_mega_args && typeof A.kf_mega_args === 'object'
+  ? A.kf_mega_args : {}).filter(([k]) => /^mega_/.test(k)));
+const kfMegaLaneArgs = (c, taskDir) => (KF_MEGA_MODE && taskDir && kfMegaN(kfRegionOf(c))
+  ? { ...KF_MEGA_ARGS, mode: 'mega', region_ut: taskDir } : {});
+// mode=mega's result is the version its code installed after the final re-measure (mega_deliverable). Without one,
+// a best scored candidate that beat the baseline by more than the e2e A/B noise (3%) is offered instead, marked
+// provisional (mega_provisional, kept in the slot candidate, the ledger and the report), when the lane lists one in
+// mega_candidate_registry; the lean mode=mega lists none, so its lane offers nothing then. Its own final_patch (the
+// unchanged baseline) is never taken.
+function megaLaneResult(r) {
+  if (!r || r.mode !== 'mega' || r.mega_deliverable === true) return r;
+  const best = (Array.isArray(r.mega_candidate_registry) ? r.mega_candidate_registry : [])
+    .filter((c) => ['scored', 'finalist'].includes(c.status) && Number(c.absolute_score) > 1.03 && c.patch)
+    .sort((a, b) => b.absolute_score - a.absolute_score)[0];
+  if (!best) return { ...r, final_patch: '' };
+  log(`  mode=mega selected no finalist; offering its best scored candidate ${best.id} ` +
+    `(${Number(best.absolute_score).toFixed(3)}x, not finalist-re-tested) to the hand-back check and the e2e A/B.`);
+  const x = Number(best.absolute_score);
+  return { ...r, final_patch: best.patch, final_speedup: x, final_weighted: x, final_geomean: x,
+    mega_provisional: best.id };
+}
+// mode=mega runs until its time budget (wall clock) and re-measures its finalists at the end: fit that budget inside
+// the window the lane may run, leaving room for the e2e A/B that follows, so the reserve never abandons the lane
+// before its finalist is installed and its result can still be A/B'd before Finalize.
+const megaLaneFit = (a) => (a.mode !== 'mega' || !agentxGuardsOn() ? a : { ...a, mega_time_budget_s: Math.max(1800,
+  Math.min(Number(a.mega_time_budget_s) || Infinity, Math.floor((searchWindowMs() - agentxAbMs(2)) / 1000) - 600)) });
 
 const KF_CANDIDATE_SCHEMA = obj({
   id: { type: 'string' },
@@ -3822,8 +3852,10 @@ function kfLaneTask(c) {
     launches_before: r.launches_before || (r.kernels || []).length, launches_after: r.launches_after || 1,
     suggested_design: r.fused_design || '', bitwise_exact_expected: !!r.bitwise_exact,
     ...kfPick(r, ['est_gain_pct_expected', 'single_kernel_gain_pct_expected', 'gain_basis', 'mega', 'required_gpu_count', 'comm']) };
-  const mega = !kfMegaN(r) ? '' : ` L3 MEGAKERNEL on ${kfMegaN(r)} ranks: follow the fusion-kernel skill's Mega chapter, ` +
-    `starting from the Mega skill ${KF_MEGA_SKILL}; the region UT runs every rank (scripts/mp_harness.py).`;
+  const mega = !kfMegaN(r) ? '' : KF_MEGA_MODE
+    ? ` L3 MEGAKERNEL on ${kfMegaN(r)} ranks, optimized by mode=mega on the region UT (KERNEL_PATH, region_ut).`
+    : ` L3 MEGAKERNEL on ${kfMegaN(r)} ranks: follow the fusion-kernel skill's Mega chapter, ` +
+      `starting from the Mega skill ${KF_MEGA_SKILL}; the region UT runs every rank (scripts/mp_harness.py).`;
   return `FUSION REGION ${r.id} (${r.level || '?'}): write ONE fused ${lang} kernel that replaces this whole ` +
     `kernel region of a live LLM serving stack. Read first, in this order: ${KF_COOPT_DIR}/fusion_kernel_prompt.md ` +
     `(the method, steps 0-7), ${KF_COOPT_DIR}/SKILL.md (§0.1, §0.2), then ${KF_KERNEL_SKILL} (the task dir and ` +
@@ -3958,11 +3990,13 @@ async function kfSlotCand(h, k, onWinner) {
       kernel_path: x.task_dir, workflow_dir: KERNEL_WF_DIR,
       use_expert_skills: USE_EXPERT_SKILLS ? 'true' : 'false', expert_skills_dir: EXPERT_SKILLS_DIR, ...KB_ARGS,
       budget: KERNEL_BUDGET, gpu_ids: c.gpu_id, exp_root: `${EVAL_DIR}/kernels/_exp`, ...kfLaneGpus(c),
+      ...kfMegaLaneArgs(c, x.task_dir),
       task: kfLaneTask(c) + kfOnWinnerTask(h, onWinner), apply_to_original: 'false',
     }, tag);
   } catch (e) {
     return fail(`fused kernel lane failed (${String(e).slice(0, 300)})`);
   }
+  r = megaLaneResult(r);
   // The head's own basis: workload-weighted, as its other candidates are ranked.
   const iso = !r ? 0 : KERNEL_EXTRACT_ON ? (r.final_weighted ?? r.final_speedup ?? 0)
     : (r.final_weighted != null ? r.final_weighted : r.final_geomean);
@@ -3972,6 +4006,7 @@ async function kfSlotCand(h, k, onWinner) {
   log(`  ${tag}: fused kernel ${iso.toFixed(2)}x weighted; it joins ${h.short_name}'s candidates.`);
   // kind 'authored' keeps the head's corrective re-author; winner_kind 'patch' banks it as the Milestone loop does.
   return [{ kind: 'authored', source: c.short_name, winner_kind: 'patch', language: c.candidate_backends[0],
+    ...(r.mega_provisional ? { mega_provisional: r.mega_provisional } : {}),
     final_patch: r.final_patch, kernel_eval_dir: r.eval_dir, isolated: iso, kf: c, kfx: x }];
 }
 // A region built on top of its head's banked single-kernel winner: the lane carries the winner's ... (notes N152)
@@ -6438,11 +6473,12 @@ while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET &&
     // RECURSIVE kernel layer on the IMMUTABLE task dir (one allowed nesting level via workflow()).
     let kl;
     try {
-      const r = await reserveBoundedWorkflow({ scriptPath: KERNEL_WF_SCRIPT }, {
+      let r = await reserveBoundedWorkflow({ scriptPath: KERNEL_WF_SCRIPT }, {
         kernel_path: ext.task_dir, workflow_dir: KERNEL_WF_DIR,
         use_expert_skills: USE_EXPERT_SKILLS ? 'true' : 'false', expert_skills_dir: EXPERT_SKILLS_DIR,
         ...KB_ARGS,
         budget: KERNEL_BUDGET, gpu_ids: c.gpu_id, exp_root: `${EVAL_DIR}/kernels/_exp`, ...(KF_ON && kfLaneGpus(c)),
+        ...(KF_ON && kfMegaLaneArgs(c, ext.task_dir)),
         task: (KF_ON && kfLaneTask(c)) || 'Compare candidate backends ' + JSON.stringify(c.candidate_backends || []) +
           ' for this kernel; pick the fastest that passes the immutable unittest. ' + GRAPH_REQ + (TASK || ''),
         apply_to_original: 'false',
@@ -6450,10 +6486,12 @@ while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET &&
       if (r == null && IS_AGENTX) {
         return { c, skip: true, paused: true, reason: 'kernel lane not run to completion before the final reserve' };
       }
+      r = megaLaneResult(r);
       kl = { ran: true, kernel_eval_dir: r.eval_dir, final_patch: r.final_patch,
         final_geomean: r.final_geomean,
         isolated_speedup: KERNEL_EXTRACT_ON ? (r.final_weighted ?? r.final_speedup ?? 0) : r.final_geomean,
         validation_status: r.validation_status,
+        ...(r.mega_provisional ? { mega_provisional: r.mega_provisional } : {}),
         note: (r.winner && r.winner.source) || '' };
     } catch (e) {
       kl = { ran: false, final_patch: '', final_geomean: 0, isolated_speedup: 0, validation_status: 'error', note: String(e) };
@@ -6508,7 +6546,8 @@ while (want('kernel') && !TIME_DEADLINE_HIT && dispatched < BUDGET &&
       bankAccepted(acceptedKernels, { short_name: c.short_name, backend: kl.note || '', kind: 'patch', ...e2eFrom(integ), isolated: kl.isolated_speedup }, krOf(mileIntegrateInputs));
       milestoneImproved = true;
       log(`  ${c.short_name}: ACCEPTED. e2e now ${curTput} tok/s (+${integ.e2e_delta_pct}%).`);
-      history.ledger.push({ direction: c.short_name, isolated_speedup: kl.isolated_speedup, e2e_delta_pct: integ.e2e_delta_pct, verdict: 'confirmed', lesson: integ.reason || '' });
+      history.ledger.push({ direction: c.short_name, isolated_speedup: kl.isolated_speedup, e2e_delta_pct: integ.e2e_delta_pct, verdict: 'confirmed', lesson: integ.reason || '',
+        ...(kl.mega_provisional ? { mega_provisional: kl.mega_provisional } : {}) });
     } else {
       // As in the head track: a fixable reject or warmup crash earns a corrective re-author (not charged to ... (notes N201)
       const reason = gateRejectReason(integ, c.pct_gpu_time, kl.isolated_speedup);
